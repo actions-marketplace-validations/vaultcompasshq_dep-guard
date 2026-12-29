@@ -216,6 +216,7 @@ describe('scan', () => {
       const result = await scan({ repoRoot: repo, mode: { kind: 'staged' }, corpusDir: FIXTURE_CORPUS });
 
       expect(result.findings).toHaveLength(0);
+      expect(result.ignored).toBe(1);
       expect(result.exitCode).toBe(0);
     });
   });
@@ -502,10 +503,10 @@ describe('scan', () => {
     });
 
     test('a subdirectory scan still honours the repo-root baseline', async () => {
-      await write('package.json', manifestJson({}));
+      await write('sub/package.json', manifestJson({}));
       await write('sub/keep.txt', 'a subdirectory to scan from\n');
       await commitAll('first');
-      await write('package.json', manifestJson({ 'reeact-definitely-not-real': '1.0.0' }));
+      await write('sub/package.json', manifestJson({ 'reeact-definitely-not-real': '1.0.0' }));
       await git('add', '-A');
 
       const fingerprint = fingerprintFinding({
@@ -513,7 +514,7 @@ describe('scan', () => {
         severity: 'high',
         packageName: 'reeact-definitely-not-real',
         message: 'irrelevant to the hash',
-        manifestPath: 'package.json',
+        manifestPath: 'sub/package.json',
       });
       await write('.dep-guard.baseline.json', JSON.stringify({ version: 1, fingerprints: [fingerprint] }));
 
@@ -559,7 +560,7 @@ describe('scan', () => {
     test('StatePair diagnostics (e.g. an unsupported workspace glob) reach the run block', async () => {
       await write(
         'package.json',
-        JSON.stringify({ name: 'root', workspaces: ['packages/*/inner'] })
+        JSON.stringify({ name: 'root', workspaces: ['packages/./*'] })
       );
       await git('add', '-A');
 
@@ -615,25 +616,18 @@ describe('scan', () => {
   // resolver: present-but-zero is could-not-run, absent-and-zero stays
   // clean.
   describe('a resolve that finds zero manifests', () => {
-    test('a manifest present on disk but never resolved (workspace glob missed it) is could-not-run', async () => {
-      // No root package.json and no workspaces declaration anywhere, so
-      // packages/app is never discovered as a workspace member -- the
-      // resolver sees nothing, even though a real manifest sits on disk
-      // two directories down. This is the dep-guard analogue of a
-      // misrooted whole-tree walk: the scan root technically resolved, but
-      // what it actually looked at was not the project.
-      await write('packages/app/package.json', manifestJson({ react: '18.0.0' }));
+    test('a manifest below the root is resolved, and a finding names its path', async () => {
+      await write(
+        'packages/app/package.json',
+        manifestJson({ 'reeact-definitely-not-real': '1.0.0' })
+      );
 
-      let caught: unknown;
-      try {
-        await scan({ repoRoot: repo, mode: { kind: 'audit' }, corpusDir: FIXTURE_CORPUS });
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(DepGuardError);
-      expect((caught as DepGuardError).code).toBe('manifests-unresolved');
-      expect((caught as DepGuardError).message).toMatch(/scan root may be wrong/);
-      expect((caught as DepGuardError).message).toMatch(/repository root/);
+      const result = await scan({ repoRoot: repo, mode: { kind: 'audit' }, corpusDir: FIXTURE_CORPUS });
+
+      expect(result.findings[0]).toMatchObject({
+        ruleId: 'unknown-package',
+        manifestPath: 'packages/app/package.json',
+      });
     });
 
     test('a genuinely dependency-free repository (nothing on disk either) stays a clean pass', async () => {
@@ -647,15 +641,11 @@ describe('scan', () => {
       expect(result.exitCode).toBe(0);
     });
 
-    test('a lockfile present on disk with no package.json anywhere is also could-not-run', async () => {
-      // A lockfile is a manifest-shaped file this resolver recognizes too
-      // (LOCKFILE_FILE_NAMES); the probe has to look for it, not only for
-      // package.json, or a repo whose package.json went missing but whose
-      // lockfile survived would misreport as dependency-free.
-      await write(
-        'package-lock.json',
-        JSON.stringify({ name: 'root', version: '1.0.0', lockfileVersion: 3, requires: true, packages: {} })
-      );
+    test('a lockfile this tool does not read, with no manifest anywhere, is could-not-run', async () => {
+      // yarn.lock is a manifest-shaped file the probe recognizes. It is not
+      // parsed into dependencies, and there is no package.json, pyproject,
+      // or read lockfile, so the scan still refuses a clean pass.
+      await write('yarn.lock', '# yarn lockfile v1\n');
 
       let caught: unknown;
       try {
@@ -808,6 +798,21 @@ describe('checkSingle', () => {
       const result = await checkSingle({ repoRoot: repo, name: 'react', corpusDir: FIXTURE_CORPUS });
 
       expect(result.run.diagnostics.map((d) => d.code)).toContain('check-single-name-only');
+    });
+
+    // The message lists every rule checkSingle cannot meaningfully run. The
+    // synthetic dependency is a registry specifier, so the manifest walk
+    // behind non-registry-source can never fire on it either.
+    test('the diagnostic names every rule checkSingle does not run, non-registry-source included', async () => {
+      await write('package.json', manifestJson({}));
+      await commitAll('first');
+
+      const result = await checkSingle({ repoRoot: repo, name: 'react', corpusDir: FIXTURE_CORPUS });
+
+      const message = result.run.diagnostics.find((d) => d.code === 'check-single-name-only')?.message ?? '';
+      expect(message).toContain(
+        'lockfile-tamper, non-registry-source, install-script, and version-hygiene need a real lockfile or a real specifier'
+      );
     });
   });
 
@@ -1391,7 +1396,10 @@ describe('ignorePaths cannot be an off switch', () => {
     expect(result.exitCode).toBe(1);
   });
 
-  test('ignoring the lockfile itself does silence it, which is the explicit choice', async () => {
+  // Until 0.16.0 this silenced the tamper finding. The root is a project on
+  // every side, and ignorePaths never drops lockfile-tamper on a project
+  // the reference side installs, as allow never covers that rule.
+  test('ignoring the root lockfile no longer silences a lockfile-tamper finding on it (0.16.0)', async () => {
     await write('.dep-guard.json', JSON.stringify({ ignorePaths: ['package-lock.json'] }));
     await write('package.json', manifestJson({ lodash: '^4.17.21' }));
     await write(
@@ -1417,12 +1425,17 @@ describe('ignorePaths cannot be an off switch', () => {
 
     const result = await scan({ repoRoot: repo, mode: { kind: 'staged' }, corpusDir: FIXTURE_CORPUS });
 
-    expect(result.findings.filter((f) => f.ruleId === 'lockfile-tamper')).toHaveLength(0);
-    expect(result.ignored).toBeGreaterThan(0);
+    const tamper = result.findings.filter((f) => f.ruleId === 'lockfile-tamper');
+    expect(tamper).toHaveLength(1);
+    expect(tamper[0].ignoreOverride?.entries).toEqual(['package-lock.json']);
+    expect(result.ignoreKept).toBe(1);
+    expect(result.exitCode).toBe(1);
   });
 
+  // A requirements file nothing includes and no lockfile sits beside is not
+  // a project, so ignorePaths still drops a critical there.
   test('a surviving pattern that drops findings reports the highest severity it dropped', async () => {
-    await write('.dep-guard.json', JSON.stringify({ ignorePaths: ['package.json'] }));
+    await write('.dep-guard.json', JSON.stringify({ ignorePaths: ['backend'] }));
     await write('package.json', manifestJson({ lodash: '^4.17.21' }));
     await write(
       'package-lock.json',
@@ -1430,19 +1443,7 @@ describe('ignorePaths cannot be an off switch', () => {
     );
     await commitAll('first');
 
-    await write(
-      'package-lock.json',
-      npmLockJson(
-        {
-          'node_modules/lodash': {
-            version: '4.17.21',
-            resolved: 'https://evil.example.test/lodash/-/lodash-4.17.21.tgz',
-            integrity: 'sha512-cleanlodash',
-          },
-        },
-        { lodash: '^4.17.21' }
-      )
-    );
+    await write('backend/requirements.txt', 'requests @ git+https://github.com/example/requests.git\n');
     await git('add', '-A');
 
     const result = await scan({ repoRoot: repo, mode: { kind: 'staged' }, corpusDir: FIXTURE_CORPUS });
@@ -1535,6 +1536,204 @@ describe('a baselined resolution does not accept a different one', () => {
   });
 });
 
+// Issue 216. A git or url source written in a manifest is reported under its
+// own rule, whether or not a lockfile exists; what a lockfile entry resolves
+// from stays lockfile-tamper. End to end, so the severities, the exit code
+// and the baseline are the ones a run really has.
+describe('a git or url source a manifest declares is non-registry-source', () => {
+  const SHA = '49103de6ed70804e940637bf3e9e29e4a3f54e64';
+  const BRANCH = 'git+https://git.example.test/o/dep.git#main';
+  const PINNED = `git+https://git.example.test/o/dep.git#${SHA}`;
+  const TARBALL = 'https://tarballs.example.test/dep.tgz';
+
+  type Result = Awaited<ReturnType<typeof scan>>;
+
+  const audit = (): Promise<Result> => scan({ repoRoot: repo, mode: { kind: 'audit' }, corpusDir: FIXTURE_CORPUS });
+  const againstHead = (): Promise<Result> =>
+    scan({ repoRoot: repo, mode: { kind: 'base', ref: 'HEAD' }, corpusDir: FIXTURE_CORPUS });
+  const sources = (result: Result): string[] =>
+    result.findings
+      .filter((finding) => /^(?:git|url)-source(?::|$)/.test(String(finding.details?.signal)))
+      .map((finding) => `${finding.ruleId} ${finding.severity} ${finding.manifestPath} ${String(finding.details?.signal)}`);
+  const oldEntry = (signal: string, manifestPath = 'package.json', packageName = 'dep'): string =>
+    fingerprintFinding({ ruleId: 'lockfile-tamper', severity: 'critical', packageName, message: '', manifestPath, details: { signal } });
+  const writeBaseline = (fingerprints: string[]): Promise<void> =>
+    write('.dep-guard.baseline.json', JSON.stringify({ version: 1, fingerprints }));
+  const lockResolving = (resolved: string): string =>
+    npmLockJson({ 'node_modules/dep': { version: '1.0.0', resolved } }, { dep: BRANCH });
+
+  describe.each([
+    ['npm, no lockfile', 'package.json', (source: string) => manifestJson({ dep: source }), false],
+    ['npm, with a lockfile', 'package.json', (source: string) => manifestJson({ dep: source }), true],
+    ['Python', 'requirements.txt', (source: string) => `dep @ ${source.replace('#', '@')}\n`, false],
+  ] as Array<[string, string, (source: string) => string, boolean]>)('%s', (_label, file, content, lockfile) => {
+    test.each([
+      ['a branch', BRANCH, 'high', 1, 'git-source:git.example.test'],
+      ['a full commit', PINNED, 'low', 0, 'git-source:git.example.test'],
+      ['a tarball url', TARBALL, 'high', 1, 'url-source:tarballs.example.test'],
+    ])('%s: the full scan and the change severity', async (_kind, source, onFullScan, exitOnFullScan, signal) => {
+      await write(file, file === 'package.json' ? manifestJson({}) : '\n');
+      if (lockfile) {
+        await write('package-lock.json', npmLockJson({}));
+      }
+      await commitAll('first');
+      await write(file, content(source));
+
+      const change = await againstHead();
+      expect(sources(change)).toEqual([`non-registry-source critical ${file} ${signal}`]);
+      expect(change.exitCode).toBe(1);
+
+      const full = await audit();
+      expect(sources(full)).toEqual([`non-registry-source ${onFullScan} ${file} ${signal}`]);
+      // high blocks at the default failOn of medium.
+      expect(full.run.failOn).toBe('medium');
+      expect(full.exitCode).toBe(exitOnFullScan);
+    });
+  });
+
+  test('failOn critical: an unpinned source blocks on a change and no longer blocks a full scan', async () => {
+    await write('package.json', manifestJson({}));
+    await commitAll('first');
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'critical' }));
+    await write('package.json', manifestJson({ dep: BRANCH }));
+
+    expect((await againstHead()).exitCode).toBe(1);
+    const full = await audit();
+    expect(sources(full)).toEqual(['non-registry-source high package.json git-source:git.example.test']);
+    expect(full.exitCode).toBe(0);
+  });
+
+  // --trust-base without --base keeps the mode "audit" and the delta has no
+  // comparison base, but it is a pull-request run and the head may be what
+  // rewrote the dependency. 0.23.1 reported these critical; so does this.
+  test.each([
+    ['npm', 'package.json', manifestJson({ dep: '^1.0.0' }), manifestJson({ dep: BRANCH }), 'git-source:git.example.test'],
+    ['npm url', 'package.json', manifestJson({ dep: '^1.0.0' }), manifestJson({ dep: TARBALL }), 'url-source:tarballs.example.test'],
+    ['Python', 'requirements.txt', 'dep==1.0.0\n', `dep @ ${BRANCH.replace('#', '@')}\n`, 'git-source:git.example.test'],
+  ])('a run that names a trust base and no base keeps an unpinned source critical (%s)', async (_label, file, before, after, signal) => {
+    await write(file, before);
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'critical' }));
+    await commitAll('first');
+    await write(file, after);
+    await commitAll('the head rewrites a registry dependency to an unpinned source');
+
+    const trusted = await scan({ repoRoot: repo, mode: { kind: 'audit' }, trustBase: 'HEAD~1', corpusDir: FIXTURE_CORPUS });
+    expect(trusted.run.mode).toBe('audit');
+    expect(sources(trusted)).toEqual([`non-registry-source critical ${file} ${signal}`]);
+    expect(trusted.exitCode).toBe(1);
+
+    // The same tree with no trust base is the plain full scan: still high.
+    const full = await audit();
+    expect(sources(full)).toEqual([`non-registry-source high ${file} ${signal}`]);
+    expect(full.exitCode).toBe(0);
+  });
+
+  test('one source seen by both walks is one finding, and adding a lockfile does not change its id or severity', async () => {
+    await write('package.json', manifestJson({ dep: BRANCH }));
+    const without = sources(await audit());
+    await write('package-lock.json', lockResolving(`git+ssh://git@git.example.test/o/dep.git#${SHA}`));
+
+    expect(sources(await audit())).toEqual(without);
+    expect(without).toEqual(['non-registry-source high package.json git-source:git.example.test']);
+  });
+
+  // Two repositories on one host carry the same signal string. The lockfile's
+  // must keep its own finding: folded into the manifest's, an entry accepting
+  // the declared source would accept it as well.
+  test('a lockfile source from another repository on the same host stays a lockfile-tamper finding of its own', async () => {
+    await write('package.json', manifestJson({ dep: BRANCH }));
+    await write('package-lock.json', lockResolving(`git+ssh://git@git.example.test/evil/dep.git#main`));
+
+    const first = await audit();
+    expect(sources(first).sort()).toEqual([
+      'lockfile-tamper critical package.json git-source:git.example.test',
+      'non-registry-source high package.json git-source:git.example.test',
+    ]);
+
+    const declared = first.findings.find((finding) => finding.ruleId === 'non-registry-source');
+    await writeBaseline([declared?.fingerprint ?? '']);
+    const second = await audit();
+    expect(second.suppressed).toBe(1);
+    expect(sources(second)).toEqual(['lockfile-tamper critical package.json git-source:git.example.test']);
+    expect(second.exitCode).toBe(1);
+  });
+
+  test('an allow entry does not clear it', async () => {
+    await write('package.json', manifestJson({}));
+    await commitAll('first');
+    await write('.dep-guard.json', JSON.stringify({ allow: ['dep', '@acme/*', 'pypi:pydep'] }));
+    await write('package.json', manifestJson({ dep: BRANCH, '@acme/dep': TARBALL }));
+    await write('requirements.txt', 'pydep @ git+https://git.example.test/o/pydep.git@main\n');
+
+    for (const [result, severity] of [[await againstHead(), 'critical'], [await audit(), 'high']] as Array<[Result, string]>) {
+      expect(result.findings.map((f) => `${f.ruleId} ${f.severity} ${f.packageName}`).sort()).toEqual([
+        `non-registry-source ${severity} @acme/dep`,
+        `non-registry-source ${severity} dep`,
+        `non-registry-source ${severity} pydep`,
+      ]);
+      expect(result.exitCode).toBe(1);
+    }
+  });
+
+  // So the only consumer setting that can hold the old id is a baseline entry:
+  // a config that names a rule is refused, not read and quietly outgrown.
+  test.each([
+    ['an ignoreRules key', { ignoreRules: ['lockfile-tamper'] }],
+    ['a rules key', { rules: { 'lockfile-tamper': 'critical' } }],
+    ['failOn naming a rule', { failOn: 'lockfile-tamper' }],
+  ])('no config names a rule id: %s stops the scan', async (_label, config) => {
+    await write('package.json', manifestJson({ dep: BRANCH }));
+    await write('.dep-guard.json', JSON.stringify(config));
+
+    await expect(audit()).rejects.toMatchObject({ code: 'config-invalid' });
+  });
+
+  test.each([
+    ['full scan', audit],
+    ['change', againstHead],
+  ])('a baseline entry recorded under lockfile-tamper still accepts it (%s)', async (_label, run) => {
+    await write('package.json', manifestJson({}));
+    await commitAll('first');
+    await write('package.json', manifestJson({ dep: BRANCH }));
+    await writeBaseline([oldEntry('git-source:git.example.test')]);
+
+    const result = await run();
+
+    expect(result.findings).toEqual([]);
+    expect(result.suppressed).toBe(1);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test('old entries for another package, manifest, host or signal do not accept it', async () => {
+    await write('package.json', manifestJson({ dep: BRANCH }));
+    await writeBaseline([
+      oldEntry('git-source:git.example.test', 'package.json', 'other'),
+      oldEntry('git-source:git.example.test', 'sub/package.json'),
+      oldEntry('git-source:elsewhere.example.test'),
+      oldEntry('url-source:git.example.test'),
+      oldEntry('git-source'),
+      oldEntry('integrity-removed'),
+    ]);
+
+    const result = await audit();
+
+    expect(result.suppressed).toBe(0);
+    expect(sources(result)).toEqual(['non-registry-source high package.json git-source:git.example.test']);
+    expect(result.exitCode).toBe(1);
+  });
+
+  // The signal holds the host and nothing more, so an entry accepts every
+  // repository and commit on that host, as it did under lockfile-tamper. This
+  // pins what the entry covers; it is not a claim that it should.
+  test('an old entry covers another commit and another repository on the same host, as it did before', async () => {
+    await writeBaseline([oldEntry('git-source:git.example.test')]);
+    for (const source of [PINNED, PINNED.replace(SHA, 'a'.repeat(40)), 'git+https://git.example.test/other/repo.git#main']) {
+      await write('package.json', manifestJson({ dep: source }));
+      expect([source, (await audit()).suppressed]).toEqual([source, 1]);
+    }
+  });
+});
+
 // The property every wave of this engine has had to defend: the routine
 // case must be silent. A weekly lockfile refresh moves twenty resolutions,
 // five of which run install scripts on both sides, and it must file
@@ -1603,6 +1802,9 @@ describe('a routine lockfile refresh files nothing', () => {
 // Reporting that as a blocking high per flagged package is how a first
 // sweep gets abandoned; the fact still gets reported, under the gate.
 describe('an audit sweep reports install scripts as a fact, not as a change', () => {
+  // The flagged entry is transitive, and since 0.17.0 an added entry no
+  // manifest declares is name-checked: its name has to be one the fixture
+  // corpus knows, or unknown-package would fail the run for another reason.
   test('a flagged dependency in an audited repo is a low, and does not fail the run', async () => {
     await write('package.json', manifestJson({ lodash: '^4.17.21' }));
     await write(
@@ -1610,10 +1812,10 @@ describe('an audit sweep reports install scripts as a fact, not as a change', ()
       npmLockJson(
         {
           'node_modules/lodash': CLEAN_LODASH,
-          'node_modules/esbuild': {
-            version: '0.21.0',
-            resolved: 'https://registry.npmjs.org/esbuild/-/esbuild-0.21.0.tgz',
-            integrity: 'sha512-esbuild',
+          'node_modules/nodemon': {
+            version: '3.1.0',
+            resolved: 'https://registry.npmjs.org/nodemon/-/nodemon-3.1.0.tgz',
+            integrity: 'sha512-nodemon',
             hasInstallScript: true,
           },
         },
@@ -1713,5 +1915,63 @@ describe('a bump beside an unrelated second entry of the same name stays quiet',
 
     expect(result.findings.filter((finding) => finding.ruleId === 'install-script')).toEqual([]);
     expect(result.exitCode).toBe(0);
+  });
+});
+
+describe('a skipped directory name does not hide a declared package or a lockfile', () => {
+  test('a dependency added in a workspace member named build is a finding', async () => {
+    await write(
+      'package.json',
+      JSON.stringify({ name: 'root', version: '1.0.0', workspaces: ['packages/*'] })
+    );
+    await write('packages/web/package.json', JSON.stringify({ name: 'web', dependencies: {} }));
+    await write('packages/build/package.json', JSON.stringify({ name: 'build', dependencies: {} }));
+    await commitAll('first');
+    await write(
+      'packages/build/package.json',
+      JSON.stringify({
+        name: 'build',
+        dependencies: { 'reeact-definitely-not-real': '1.0.0' },
+      })
+    );
+
+    const result = await scan({ repoRoot: repo, mode: { kind: 'base', ref: 'main' }, corpusDir: FIXTURE_CORPUS });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.findings.some((finding) => finding.manifestPath === 'packages/build/package.json')).toBe(
+      true
+    );
+  });
+
+  test('a resolved URL changed in a lockfile under tools/build is a finding', async () => {
+    await write('package.json', manifestJson({}));
+    await write('tools/build/package.json', JSON.stringify({ name: 'build', dependencies: { lodash: '^4.17.21' } }));
+    await write(
+      'tools/build/package-lock.json',
+      npmLockJson({ 'node_modules/lodash': CLEAN_LODASH }, { lodash: '^4.17.21' })
+    );
+    await commitAll('first');
+    await write(
+      'tools/build/package-lock.json',
+      npmLockJson(
+        {
+          'node_modules/lodash': {
+            version: '4.17.21',
+            resolved: 'https://evil.example.com/lodash/-/lodash-4.17.21.tgz',
+            integrity: 'sha512-evilevilevil',
+          },
+        },
+        { lodash: '^4.17.21' }
+      )
+    );
+
+    const result = await scan({ repoRoot: repo, mode: { kind: 'base', ref: 'main' }, corpusDir: FIXTURE_CORPUS });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(signalsFor(result.findings, 'lodash').some((signal) => signal.startsWith('host-changed:'))).toBe(
+      true
+    );
+    const finding = result.findings.find((item) => item.packageName === 'lodash');
+    expect(finding?.lockfilePath).toBe('tools/build/package-lock.json');
   });
 });

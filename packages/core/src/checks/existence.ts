@@ -1,7 +1,11 @@
 import type { Finding } from '../types.js';
 import { allowClears, isInternalName } from './allow.js';
-import { newRegistryNames } from './candidates.js';
+import { aliasedByClause, newRegistryNames } from './candidates.js';
 import type { Check } from './types.js';
+import { npmScopeKind, quotedNpmName, shown } from '../quoting.js';
+import { privatePinnedScope } from '../online/registry-scope.js';
+
+const PRIVATE_SCOPE_SKIPPED = 'unknown-package-private-scope-skipped';
 
 // The hallucination signal: a dependency name that was not on the registry
 // when the corpus was built.
@@ -32,6 +36,26 @@ export const existenceCheck: Check = (ctx) => {
       continue;
     }
 
+    // A scope the project .npmrc pins to a non-public registry is resolved
+    // there, so the public corpus has nothing to say about it, and the
+    // online lookup skips it for the same reason. The pins are a control
+    // input: on a --trust-base run they come from the trust base, so a pull
+    // request cannot add a pin and use it in the same change.
+    const privateScope = privatePinnedScope(ctx, registryName);
+    if (privateScope !== null) {
+      const scope = shown(npmScopeKind(ctx.delta, registryName), privateScope);
+      if (!ctx.diagnostics.some((d) => d.code === PRIVATE_SCOPE_SKIPPED && d.message.startsWith(`${scope}:`))) {
+        ctx.diagnostics.push({
+          code: PRIVATE_SCOPE_SKIPPED,
+          message:
+            `${scope}: pinned to a non-public registry in the project .npmrc (on a --trust-base ` +
+            'run, the .npmrc of the trust base), so names in this scope were not checked against the ' +
+            'public package corpus',
+        });
+      }
+      continue;
+    }
+
     // The name would be reported as unknown from here. An allow entry
     // silences it -- recorded at THIS point, past the corpus and
     // internal-name gates above, so a clearance is counted only where a
@@ -41,14 +65,18 @@ export const existenceCheck: Check = (ctx) => {
       continue;
     }
 
-    const via = change.protocol === 'alias' ? ` (aliased by dependency "${change.name}")` : '';
+    const via = aliasedByClause(change);
     findings.push({
       ruleId: 'unknown-package',
       severity: 'high',
       packageName: registryName,
       message:
-        `"${registryName}"${via} is not in the known-package corpus built ${ctx.corpus.builtAt}. ` +
-        'It may be hallucinated, or published after that date.',
+        `${quotedNpmName(ctx.delta, registryName)}${via} is not in the known-package corpus built ${ctx.corpus.builtAt}. ` +
+        (change.bundled === true
+          ? "Its lockfile entry is marked inBundle, so it ships inside its parent package's tarball rather " +
+            'than being fetched by name: it may be a private or unpublished package the parent bundles. ' +
+            'Check what the parent package ships.'
+          : 'It may be hallucinated, or published after that date.'),
       manifestPath: change.manifestPath,
       details: {
         specifier: change.specifier,

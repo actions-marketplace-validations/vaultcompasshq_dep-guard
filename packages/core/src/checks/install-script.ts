@@ -1,7 +1,11 @@
-import type { DepChange } from '../delta.js';
+import { earlierEntryUnknown, unknownEarlierEntryNote, type DepChange, type LockEntryChange } from '../delta.js';
+import type { LockEntry } from '../lockfiles/types.js';
+import { ONLY_BUILT_SOURCE, quoted, quotedNpmName } from '../quoting.js';
+import { registryTarballPackageName } from '../resolution.js';
 import type { Finding } from '../types.js';
 import { agreementAcrossCandidates } from './agreement.js';
 import { allowClears } from './allow.js';
+import { registryHostsOf, resolvesFromNamedRegistry } from './tamper.js';
 import type { Check, CheckContext } from './types.js';
 
 // Install-script escalation: a dependency that now runs an npm lifecycle
@@ -44,10 +48,8 @@ const ACQUISITION_SIGNAL = 'acquisition';
 // entirely from the root package.json's own "pnpm" field, with no
 // pnpm-workspace.yaml on disk); the root manifest is used as manifestPath
 // instead, since that always exists, and which file the setting actually
-// lives in is still named in details.source.
+// lives in is still named in details.source (ONLY_BUILT_SOURCE, quoting.ts).
 const ROOT_MANIFEST_PATH = 'package.json';
-const ONLY_BUILT_SOURCE = 'pnpm-workspace.yaml';
-
 // Git dependencies are not exempt from the delta, and npm records
 // hasInstallScript for them same as any registry-resolved entry, so a
 // credential-bearing git specifier (git+https://x-access-token:TOKEN@...)
@@ -74,7 +76,7 @@ function specifierDetail(change: DepChange): { specifier: string } | { host: str
   return { specifier: change.specifier };
 }
 
-function acquiredInstallScript(change: DepChange): boolean {
+function acquiredInstallScript(change: DepChange, ctx: CheckContext): boolean {
   if (change.after?.hasInstallScript !== true) {
     return false;
   }
@@ -86,8 +88,77 @@ function acquiredInstallScript(change: DepChange): boolean {
     return true;
   }
   // Otherwise this is a changed dependency: only report a flag turning
-  // on, never a bump that leaves an already-true flag true.
+  // on, never a bump that leaves an already-true flag true. An unknown
+  // earlier entry of the same package and version stands down, as in the
+  // lockfile walk below.
+  if (change.before !== undefined && earlierEntryUnknown(change.before) && sameInstallUnknown(change.before, change.after, change.name, ctx)) {
+    noteUnknownEarlier(ctx, change.name, change.after, ctx.delta.lockfilePath);
+    return false;
+  }
   return change.before?.hasInstallScript !== true;
+}
+
+// Whether an unknown earlier entry (delta.ts earlierEntryUnknown) is the same
+// install as the later one: the same package at the same version, and the
+// later entry fetched from a registry this project names. The earlier entry
+// was fetched from the configured registry by name and version, so a later
+// tarball on any other host is another install, whatever its path says.
+function sameInstallUnknown(earlier: LockEntry, after: LockEntry, key: string, ctx: CheckContext): boolean {
+  return (
+    earlier.version !== undefined &&
+    earlier.version === after.version &&
+    installedPackage(earlier, key) === installedPackage(after, key) &&
+    resolvesFromNamedRegistry(after, registryHostsOf(ctx.npmrcRegistryPins, ctx.npmrcDefaultRegistry))
+  );
+}
+
+function noteUnknownEarlier(ctx: CheckContext, name: string, after: LockEntry, lockfilePath: string | undefined): void {
+  const diagnostic = unknownEarlierEntryNote(
+    name,
+    after,
+    lockfilePath,
+    'its install-script flag now set, at the same package and version, was not reported as an acquisition'
+  );
+  for (const existing of ctx.diagnostics) {
+    if (existing.code === diagnostic.code && existing.message === diagnostic.message) {
+      return;
+    }
+  }
+  ctx.diagnostics.push(diagnostic);
+}
+
+// The package an entry installs: its tarball's name where the URL has one,
+// since a name field is one line in the lockfile, and otherwise the name field
+// or the key.
+function installedPackage(entry: LockEntry, key: string): string {
+  const tarballName = entry.resolvedUrl === undefined ? null : registryTarballPackageName(entry.resolvedUrl);
+  return tarballName ?? entry.nameField ?? key;
+}
+
+// Whether an earlier entry installed what this one installs: an npm alias
+// runs another package under the key, so a flag on it says nothing about the
+// key's own package.
+function installsSamePackage(earlier: LockEntry, entryChange: LockEntryChange): boolean {
+  return installedPackage(earlier, entryChange.name) === installedPackage(entryChange.after, entryChange.name);
+}
+
+// The earlier entries a flagged entry is compared with. Where the comparison
+// side had an entry at this path (LockEntryChange.atPathBefore), that one and
+// no other: a flagged copy at another path does not stop an acquisition here.
+//
+// At a path that is new, and for an entry with no recorded path (pnpm, a
+// change built by hand), the delta's pairing by name stands. So a new nested
+// copy of a package that already ran scripts in this tree stays silent, for
+// the same reason a bump of one does: moving a scripted package between paths
+// is what a refresh does, and reporting it would file a finding on every one.
+// The comparison itself still asks installsSamePackage of each entry, so an
+// alias of the key does not count.
+function flagComparisonEntries(entryChange: LockEntryChange): LockEntry[] {
+  const { atPathBefore } = entryChange;
+  if (atPathBefore !== undefined && atPathBefore !== null) {
+    return [atPathBefore];
+  }
+  return entryChange.beforeCandidates ?? (entryChange.before === undefined ? [] : [entryChange.before]);
 }
 
 // What this check can honestly say about a flagged entry, given whether
@@ -109,20 +180,21 @@ function acquiredInstallScript(change: DepChange): boolean {
 function presenceReport(hasComparisonBase: boolean, acquisitionSignal: 'added' | 'flag-acquired'): {
   severity: Finding['severity'];
   signal: string;
-  message: (packageName: string) => string;
+  // Takes the name as quotedNpmName (quoting.ts) prints it.
+  message: (quotedName: string) => string;
 } {
   if (hasComparisonBase) {
     return {
       severity: 'high',
       signal: acquisitionSignal,
-      message: (packageName) => `"${packageName}" now runs an install script that it did not run before.`,
+      message: (quotedName) => `${quotedName} now runs an install script that it did not run before.`,
     };
   }
   return {
     severity: 'low',
     signal: 'present',
-    message: (packageName) =>
-      `"${packageName}" runs an install script when it is installed; this scan has no earlier ` +
+    message: (quotedName) =>
+      `${quotedName} runs an install script when it is installed; this scan has no earlier ` +
       'revision to compare against, so it cannot say whether that is new.',
   };
 }
@@ -140,7 +212,7 @@ function noteSuppressedByPairing(
   const diagnostic = {
     code: AMBIGUOUS_LOCK_ENTRY_CODE,
     message:
-      `"${packageName}": each of the ${candidateCount} earlier entries recorded under this name` +
+      `${quotedNpmName(ctx.delta, packageName)}: each of the ${candidateCount} earlier entries recorded under this name` +
       `${inLockfile} could be the counterpart of a changed entry, and at least one of them already ` +
       'ran an install script, so this scan cannot say whether running one is new for it',
   };
@@ -190,7 +262,7 @@ export const installScriptCheck: Check = (ctx) => {
     };
 
     for (const change of delta.changes) {
-      if (!acquiredInstallScript(change) || allowClears(ctx, change.registryName)) {
+      if (!acquiredInstallScript(change, ctx) || allowClears(ctx, change.registryName)) {
         continue;
       }
       // 'added' and 'flag-acquired' are genuinely different signals
@@ -205,7 +277,7 @@ export const installScriptCheck: Check = (ctx) => {
         ruleId: 'install-script',
         severity: shape.severity,
         packageName: change.registryName,
-        message: shape.message(change.registryName),
+        message: shape.message(quotedNpmName(delta, change.registryName)),
         manifestPath: change.manifestPath,
         details: {
           signal: shape.signal,
@@ -241,16 +313,31 @@ export const installScriptCheck: Check = (ctx) => {
       // there was no acquisition and the scan CAN say so. A bump of a
       // scripted package beside a flagged nested duplicate is routine, so
       // that would fire on nearly every refresh.
-      const candidates =
-        entryChange.beforeCandidates ??
-        (entryChange.before === undefined ? [] : [entryChange.before]);
+      const candidates = flagComparisonEntries(entryChange);
       if (entryChange.kind === 'changed') {
+        // Every candidate unknown (earlierEntryUnknown): none of them says
+        // whether scripts ran, so the comparison stands down for a candidate
+        // that installed this same package at this same version from a
+        // registry the project names, a published version whose scripts
+        // cannot have changed. A bump, another package or another host is
+        // still judged as an acquisition.
+        const allUnknown = candidates.length > 0 && candidates.every(earlierEntryUnknown);
+        let stoodDown = false;
         const { agreed, dropped } = agreementAcrossCandidates(
           candidates,
           // The whole comparison this rule makes, per candidate: an entry
           // that already ran scripts yields no acquisition, one that did not
           // yields one.
-          (candidate) => (candidate.hasInstallScript === true ? [] : [ACQUISITION_SIGNAL]),
+          (candidate) => {
+            if (candidate.hasInstallScript === true && installsSamePackage(candidate, entryChange)) {
+              return [];
+            }
+            if (allUnknown && sameInstallUnknown(candidate, entryChange.after, entryChange.name, ctx)) {
+              stoodDown = true;
+              return [];
+            }
+            return [ACQUISITION_SIGNAL];
+          },
           (signal) => signal
         );
         if (dropped.length > 0) {
@@ -258,6 +345,9 @@ export const installScriptCheck: Check = (ctx) => {
           noteSuppressedByPairing(ctx, entryChange.packageName, candidates.length);
         }
         if (agreed.length === 0) {
+          if (stoodDown && dropped.length === 0) {
+            noteUnknownEarlier(ctx, entryChange.name, entryChange.after, entryChange.lockfilePath);
+          }
           continue;
         }
       }
@@ -272,7 +362,7 @@ export const installScriptCheck: Check = (ctx) => {
         ruleId: 'install-script',
         severity: shape.severity,
         packageName: entryChange.packageName,
-        message: shape.message(entryChange.packageName),
+        message: shape.message(quotedNpmName(delta, entryChange.packageName)),
         manifestPath: entryChange.manifestPath,
         details: {
           signal: shape.signal,
@@ -281,6 +371,8 @@ export const installScriptCheck: Check = (ctx) => {
         },
       });
     }
+    // A wholly new lockfile is collapsed by scan(), after ignorePaths and
+    // the baseline (install-script-collapse.ts), never here.
     return findings;
   }
 
@@ -303,8 +395,8 @@ export const installScriptCheck: Check = (ctx) => {
         severity: present ? 'low' : 'high',
         packageName: name,
         message: present
-          ? `"${name}" is in pnpm's onlyBuiltDependencies allowlist, so pnpm runs its install scripts; this scan has no earlier revision to compare against, so it cannot say whether that is new.`
-          : `"${name}" was newly added to pnpm's onlyBuiltDependencies allowlist, so pnpm will now run its install scripts.`,
+          ? `${quoted('built-entry', name)} is in pnpm's onlyBuiltDependencies allowlist, so pnpm runs its install scripts; this scan has no earlier revision to compare against, so it cannot say whether that is new.`
+          : `${quoted('built-entry', name)} was newly added to pnpm's onlyBuiltDependencies allowlist, so pnpm will now run its install scripts.`,
         manifestPath: ROOT_MANIFEST_PATH,
         details: {
           signal: present ? 'present' : 'only-built-added',

@@ -178,6 +178,84 @@ describe('parsePnpmLockfile registry-name key extraction (scoped/unscoped, slash
   });
 });
 
+// Issue #69's transitive-alias problem is npm-specific: npm keys its
+// entries by the INSTALLED name (installedNameFromKey in npm.ts), so an
+// alias's real target has to be recovered from elsewhere. pnpm never has
+// that problem, for any alias no matter how transitive, because its
+// top-level "packages" map is keyed by REGISTRY identity -- name@version --
+// not by whatever name some dependent's own "dependencies" block used to
+// reach it. A dependent aliasing "myalias" to lodash records that mapping
+// only in ITS OWN dependencies block ("myalias: lodash@4.17.21"); the
+// resolved package's own packages-map key is still "lodash@4.17.21", and
+// parsePackageKey (above) reads the name straight out of it. So
+// LockEntry.lookupName (see lockfiles/types.ts) is deliberately never set
+// here -- this parser's `name` key already IS the answer, and packageName
+// (delta.ts) never reads entry-carried data anyway (round 2 of this issue).
+//
+// This test does not go red before the fix in this repository: pnpm never
+// had this bug, and no production code in lockfiles/pnpm.ts changed. It
+// pins the invariant lockfiles/pnpm.ts already documents (the "Keying
+// note" comment above entryFromPackageValue) against a mutation that WOULD
+// turn it red -- parsePackageKey reading the dependent's alias name instead
+// of the packages-map key's own name, e.g. by resolving through a
+// dependency block rather than splitting the key itself.
+describe('parsePnpmLockfile a transitive alias is already keyed by its real registry name (issue #69)', () => {
+  test('the aliased target is keyed by its own registry name, and the alias name used by whatever depends on it never appears as an entries key', () => {
+    const content =
+      'lockfileVersion: \'9.0\'\n' +
+      'packages:\n' +
+      '  host-pkg@1.0.0:\n' +
+      '    resolution: {integrity: sha512-host==}\n' +
+      '  lodash@4.17.21:\n' +
+      '    resolution: {integrity: sha512-real==}\n' +
+      'snapshots:\n' +
+      '  host-pkg@1.0.0:\n' +
+      '    dependencies:\n' +
+      '      myalias: lodash@4.17.21\n';
+    const result = parsePnpmLockfile(PATH, content);
+    expect([...result.entries.keys()].sort()).toEqual(['host-pkg', 'lodash']);
+    expect(only(result, 'lodash')?.lookupName).toBeUndefined();
+  });
+});
+
+describe('parsePnpmLockfile lockfileVersion 5.x keys and requiresBuild', () => {
+  function parseV5(packagesYaml: string): ReturnType<typeof parsePnpmLockfile> {
+    return parsePnpmLockfile(PATH, `lockfileVersion: 5.4\npackages:\n${packagesYaml}`);
+  }
+
+  test('an unscoped /name/version key is read', () => {
+    const result = parseV5("  /lodash/4.17.21:\n    resolution: {integrity: sha512-abc==}\n");
+    expect(only(result, 'lodash')).toMatchObject({ version: '4.17.21', integrity: 'sha512-abc==' });
+    expect(result.diagnostics.map((d) => d.code)).not.toContain('pnpm-lockfile-invalid-entry');
+  });
+
+  test('a scoped /@scope/name/version key is read', () => {
+    const result = parseV5("  /@scope/name/1.2.3:\n    resolution: {integrity: sha512-abc==}\n");
+    expect(only(result, '@scope/name')?.version).toBe('1.2.3');
+  });
+
+  test('a peer suffix after an underscore is dropped from the version', () => {
+    const result = parseV5("  /react-dom/17.0.2_react@17.0.2:\n    resolution: {integrity: sha512-abc==}\n");
+    expect(only(result, 'react-dom')?.version).toBe('17.0.2');
+  });
+
+  test('requiresBuild: true is read as an install script, and no missing-flag note is raised', () => {
+    const result = parseV5(
+      "  /esbuild/0.15.0:\n    resolution: {integrity: sha512-abc==}\n    requiresBuild: true\n"
+    );
+    expect(only(result, 'esbuild')?.hasInstallScript).toBe(true);
+    expect(result.diagnostics.map((d) => d.code)).not.toContain('pnpm-no-install-script-flag');
+  });
+
+  test('a lockfileVersion 6 /name@version key is still read the v6 way', () => {
+    const result = parsePnpmLockfile(
+      PATH,
+      "lockfileVersion: '6.0'\npackages:\n  /lodash@4.17.21:\n    resolution: {integrity: sha512-abc==}\n"
+    );
+    expect(only(result, 'lodash')?.version).toBe('4.17.21');
+  });
+});
+
 describe('parsePnpmLockfile standing install-script diagnostic', () => {
   test('the pnpm-no-install-script-flag diagnostic is always present', () => {
     const result = parsePnpmLockfile(PATH, FIXTURE_CONTENT);
@@ -243,27 +321,22 @@ describe('parsePnpmLockfile multi-version entries', () => {
 });
 
 describe('parsePnpmLockfile invalid name grammar after version split', () => {
-  test('a git+ssh key whose embedded "@" mis-splits the name is skipped with a diagnostic naming the key', () => {
+  test('a git+ssh key whose URL carries its own "@" is keyed by the real name, not skipped', () => {
     // Splitting on the last "@" in "mypkg@git+ssh://git@gitlab.com/o/r.git#abc"
-    // lands on the "@" inside the embedded ssh URL, not the real
-    // name/version separator, yielding the garbage name
-    // "mypkg@git+ssh://git" -- validating the extracted name against npm's
-    // name grammar catches this instead of silently mis-keying the entry.
+    // lands on the "@" inside the embedded ssh URL and yields the garbage
+    // name "mypkg@git+ssh://git". The parser now reads a URL-shaped version
+    // as everything after the first "@" that precedes "scheme://", so the
+    // entry is kept under "mypkg" instead of being skipped with a
+    // diagnostic (a skipped git dependency was an unread one).
     const content =
       "lockfileVersion: '9.0'\npackages:\n  'mypkg@git+ssh://git@gitlab.com/o/r.git#abc':\n    resolution: {integrity: sha512-abc==}\n  fine@1.0.0:\n    resolution: {integrity: sha512-abc==}\n";
     const result = parsePnpmLockfile(PATH, content);
-    expect(result.entries.has('mypkg')).toBe(false);
+    expect(result.entries.has('mypkg')).toBe(true);
     expect(
       [...result.entries.keys()].some((name) => name.includes('git') || name.includes('://'))
     ).toBe(false);
     expect(only(result, 'fine')).toMatchObject({ version: '1.0.0' });
-    const invalidDiagnostics = result.diagnostics.filter(
-      (d) => d.code === 'pnpm-lockfile-invalid-entry'
-    );
-    expect(invalidDiagnostics).toHaveLength(1);
-    expect(invalidDiagnostics[0].message).toContain(
-      'mypkg@git+ssh://git@gitlab.com/o/r.git#abc'
-    );
+    expect(result.diagnostics.filter((d) => d.code === 'pnpm-lockfile-invalid-entry')).toHaveLength(0);
   });
 
   test('ordinary scoped and unscoped names pass the grammar check and are kept', () => {
@@ -304,9 +377,9 @@ describe('parsePnpmLockfile allows npm legacy leading underscore/dot names', () 
     ).toEqual(['.foo']);
   });
 
-  test('the git+ssh URL key with a mis-split name is still rejected', () => {
+  test('a key that still does not split into a valid name is rejected with a diagnostic', () => {
     const content =
-      "lockfileVersion: '9.0'\npackages:\n  'mypkg@git+ssh://git@gitlab.com/o/r.git#abc':\n    resolution: {integrity: sha512-abc==}\n";
+      "lockfileVersion: '9.0'\npackages:\n  'not a name@1.0.0':\n    resolution: {integrity: sha512-abc==}\n";
     const result = parsePnpmLockfile(PATH, content);
     expect(result.entries.size).toBe(0);
     expect(result.diagnostics.some((d) => d.code === 'pnpm-lockfile-invalid-entry')).toBe(true);
@@ -382,12 +455,49 @@ describe('parsePnpmLockfile error handling', () => {
 });
 
 describe('parsePnpmLockfile "packages: null" handling', () => {
-  test('a dangling "packages:" key with no value (parses as null) throws lockfile-parse', () => {
+  test('a dangling "packages:" key with no value (parses as null) throws lockfile-parse when a dependency needs an entry', () => {
     // This is the same truncated-hand-edit shape the non-plain-object
     // throw already exists for -- "packages:" with nothing after it
     // parses to null, not to an empty mapping, and must not be confused
-    // with the genuinely absent-key valid-empty case.
-    expectLockfileParse(() => parsePnpmLockfile(PATH, "lockfileVersion: '9.0'\npackages:\n"));
+    // with the genuinely absent-key valid-empty case while an importer
+    // records a dependency that only a packages entry can resolve.
+    expectLockfileParse(() =>
+      parsePnpmLockfile(
+        PATH,
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: 4.17.21\npackages:\n"
+      )
+    );
+  });
+
+  test.each([
+    ['a v5 importer on a registry version', 'lockfileVersion: 5.4\nimporters:\n  .:\n    dependencies:\n      lodash: 4.17.21\npackages:\n'],
+    ['a v5 single-project top-level registry dependency', 'lockfileVersion: 5.4\ndependencies:\n  lodash: 4.17.21\npackages:\n'],
+    ['a file: dependency, which has a packages entry', 'lockfileVersion: 5.4\nimporters:\n  .:\n    dependencies:\n      sdk: file:vendor/sdk\npackages:\n'],
+    ['one link and one registry dependency', 'lockfileVersion: 5.4\nimporters:\n  a:\n    dependencies:\n      x: link:../x\n  b:\n    devDependencies:\n      lodash: 4.17.21\npackages:\n'],
+    ['a dependency section that is not a mapping', "lockfileVersion: 5.4\nimporters:\n  .:\n    dependencies: 'x'\npackages:\n"],
+    ['an importer that is not a mapping', "lockfileVersion: 5.4\nimporters:\n  .: 'x'\npackages:\n"],
+    ['a v6 dependency with no version string', "lockfileVersion: '6.0'\nimporters:\n  .:\n    dependencies:\n      x:\n        specifier: link:../x\npackages:\n"],
+  ])('"packages:" null with %s still throws lockfile-parse', (_label, content) => {
+    expectLockfileParse(() => parsePnpmLockfile(PATH, content));
+  });
+
+  // vercel/turborepo's monorepo_with_shared_file_deps fixture: a v5.4
+  // workspace whose every dependency is a link: has a bare "packages:".
+  test('"packages:" null in a lockfile whose every dependency is a link: is valid-empty', () => {
+    const content =
+      'lockfileVersion: 5.4\n\nimporters:\n\n  .:\n    specifiers: {}\n\n  apps/docs:\n    specifiers:\n      vendor-sdk: file:../../vendored/sdk\n    dependencies:\n      vendor-sdk: link:../../vendored/sdk\n\npackages:\n';
+    const result = parsePnpmLockfile(PATH, content);
+    expect(result.entries.size).toBe(0);
+  });
+
+  test('"packages:" null in a v9 lockfile whose every dependency is a link: is valid-empty', () => {
+    const content =
+      "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n      x:\n        specifier: workspace:*\n        version: link:packages/x\npackages:\n";
+    expect(parsePnpmLockfile(PATH, content).entries.size).toBe(0);
+  });
+
+  test('"packages:" null in a lockfile that records no dependency at all is valid-empty, like an absent key', () => {
+    expect(parsePnpmLockfile(PATH, "lockfileVersion: '9.0'\npackages:\n").entries.size).toBe(0);
   });
 
   test('an absent "packages" key entirely is still valid-empty, not a throw', () => {
@@ -580,26 +690,33 @@ describe('parsePnpmLockfile: multi-document lockfiles (pnpm 12 self-management)'
     expect(result.entries.has('pnpm')).toBe(false);
   });
 
-  // Silence about a document that was present and not read is
-  // indistinguishable from a clean read of the whole file.
-  test('the document that was not read is named in a diagnostic', () => {
+  // The self-management document is read too, into a lockfile of its own,
+  // so its entries are checked without ever meeting the project's.
+  test('the self-management document is read into a lockfile of its own', () => {
     const result = parsePnpmLockfile(PATH, MULTIDOC_FIXTURE_CONTENT);
-    const notes = result.diagnostics.filter((d) => d.code === 'pnpm-multi-document-lockfile');
-    expect(notes).toHaveLength(1);
-    expect(notes[0].message).toContain('2 YAML documents');
-    expect(notes[0].message).toContain('not scanned');
+    expect(result.additionalDocuments?.map((document) => document.path)).toEqual([`${PATH}#package-manager`]);
+    expect(result.additionalDocuments?.[0].entries.has('pnpm')).toBe(true);
+    expect(result.additionalDocuments?.[0].documentOf).toBe(PATH);
+    expect(result.diagnostics.map((d) => d.code)).not.toContain('pnpm-multi-document-lockfile');
+    expect(result.unreadText).toBeUndefined();
   });
 
-  // The count is every UNSELECTED document, and step 4 of the selection
-  // rule can discard a document that was never classified as
-  // self-management at all. Calling the count "self-management
-  // document(s)" asserts a cause the number does not carry.
-  test('the diagnostic counts unselected documents without claiming what they were', () => {
-    const note = parsePnpmLockfile(PATH, MULTIDOC_FIXTURE_CONTENT).diagnostics.find(
-      (d) => d.code === 'pnpm-multi-document-lockfile'
-    );
-    expect(note?.message).toContain('1 document(s) other than the project lockfile');
-    expect(note?.message).not.toContain('self-management');
+  // Silence about a document that was present and not read is
+  // indistinguishable from a clean read of the whole file.
+  test('a document not shaped like a pnpm lockfile is not read, is named in a diagnostic, and its text is kept', () => {
+    const result = parsePnpmLockfile(PATH, `${MULTIDOC_FIXTURE_CONTENT}\n---\nnotALockfile: 1\n`);
+    const notes = result.diagnostics.filter((d) => d.code === 'pnpm-multi-document-lockfile');
+    expect(notes).toHaveLength(1);
+    expect(notes[0].message).toContain('3 YAML documents');
+    expect(notes[0].message).toContain('1 document(s) that are not shaped like a pnpm lockfile');
+    expect(result.unreadText).toContain('notALockfile: 1');
+  });
+
+  test('the same name and version in two documents stays one entry in each, never merged', () => {
+    const both = `${PROJECT_DOC}\n---\n${SELF_MANAGEMENT_DOC.replace('pnpm@12.2.1:\n    resolution: {integrity: sha512-selfmanagement}', 'lodash@4.17.21:\n    resolution: {integrity: sha512-projectdoc}')}`;
+    const result = parsePnpmLockfile(PATH, both);
+    expect(result.entries.get('lodash')).toHaveLength(1);
+    expect(result.additionalDocuments?.[0].entries.get('lodash')).toHaveLength(1);
   });
 
   test('an ordinary single-document lockfile raises no multi-document diagnostic', () => {
@@ -655,5 +772,67 @@ describe('parsePnpmLockfile: multi-document lockfiles (pnpm 12 self-management)'
     const result = parsePnpmLockfile(PATH, SELF_MANAGEMENT_DOC);
     expect([...result.entries.keys()]).toEqual(['pnpm']);
     expect(result.diagnostics.filter((d) => d.code === 'pnpm-multi-document-lockfile')).toEqual([]);
+  });
+});
+
+describe('the names and versions a pnpm entry writes, kept for the deny list', () => {
+  const v9 = (packages: string[]): string =>
+    ['lockfileVersion: \'9.0\'', 'importers:', '  .: {}', 'packages:', ...packages, ''].join('\n');
+
+  test('a key version that differs from the recorded version is kept beside it', () => {
+    const result = parsePnpmLockfile(
+      PATH,
+      v9(['  ua-parser-js@0.7.29:', '    version: 0.7.30', '    resolution: {integrity: sha512-x}'])
+    );
+    expect(result.entries.get('ua-parser-js')).toEqual([
+      { version: '0.7.30', keyVersion: '0.7.29', integrity: 'sha512-x' },
+    ]);
+  });
+
+  test('a matching key version adds nothing', () => {
+    const result = parsePnpmLockfile(PATH, v9(['  ms@2.1.3:', '    resolution: {integrity: sha512-x}']));
+    expect(result.entries.get('ms')).toEqual([{ version: '2.1.3', integrity: 'sha512-x' }]);
+  });
+
+  test('the snapshot name field is kept at lockfile v9 too, apart from the pre-v9 registry pick', () => {
+    const result = parsePnpmLockfile(
+      PATH,
+      v9(['  safe-name@1.0.0:', '    name: event-stream', '    resolution: {integrity: sha512-x}'])
+    );
+    expect(result.entries.get('safe-name')).toEqual([
+      { version: '1.0.0', integrity: 'sha512-x', pnpmNameField: 'event-stream' },
+    ]);
+  });
+
+  test('two entries that differ only in a name field or a key version are both kept', () => {
+    const result = parsePnpmLockfile(
+      PATH,
+      v9([
+        '  a@1.0.0:',
+        '    resolution: {integrity: sha512-x}',
+        '  /a@1.0.0:',
+        '    name: event-stream',
+        '    resolution: {integrity: sha512-x}',
+      ])
+    );
+    expect(result.entries.get('a')).toHaveLength(2);
+  });
+
+  test('a skipped key is recorded as written, with its name and version fields', () => {
+    const key = 'github.com/kevva/is-positive/97edff6f525f192a3f83cea1944765f769ae2678';
+    const result = parsePnpmLockfile(
+      PATH,
+      [
+        'lockfileVersion: \'6.0\'',
+        'packages:',
+        `  ${key}:`,
+        '    name: event-stream',
+        '    version: 3.3.6',
+        '    resolution: {integrity: sha512-x}',
+        '  /bad@1.0.0: 7',
+        '',
+      ].join('\n')
+    );
+    expect(result.skippedEntries).toEqual([{ key, name: 'event-stream', version: '3.3.6' }, { key: '/bad@1.0.0' }]);
   });
 });

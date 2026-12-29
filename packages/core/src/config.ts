@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import type { ResolvedConfig } from './checks/types.js';
+import type { DenyEntry, ResolvedConfig } from './checks/types.js';
+import { isValidPythonName, normalizePypiName } from './python-names.js';
+import { hasControlCharacter, withoutByteOrderMark } from './text.js';
 import { DepGuardError, type FailOn } from './types.js';
 
 // This file owns the on-disk config format and its validation. The
@@ -25,7 +27,77 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   'extraAliases',
   'ignorePaths',
   'online',
+  'minAgeDays',
+  'minAgeAllow',
+  'onlineBudgetMs',
+  'onlineUnchecked',
+  'acknowledgedLockfiles',
+  'deny',
+  'denyUnreadLockfiles',
+  'denyUnreadAcknowledged',
 ]);
+
+// What a pull-request run with a non-empty deny list does when an install
+// lockfile cannot be read: "fail", the default, is a could-not-run (exit 2);
+// "note" keeps it a diagnostic. The same two values as onlineUnchecked, and
+// for the same reason no CLI flag.
+export const DENY_UNREAD_LOCKFILES_VALUES: ReadonlySet<string> = new Set(['fail', 'note']);
+
+// What a --base or --trust-base run does with a candidate name no online
+// step could check (online/unchecked.ts): "fail", the default, is a
+// could-not-run (exit 2); "note" keeps it a diagnostic. A string, like
+// failOn, so a later third value needs no second key. No CLI flag: the
+// workflow file is head-controlled on a same-repository pull request, and
+// an opt-out is a control, read from the trust base like every other.
+export const ONLINE_UNCHECKED_VALUES: ReadonlySet<string> = new Set(['fail', 'note']);
+
+// The lockfile names an acknowledgement may name: the root lockfiles this
+// tool inventories, written out here rather than imported so the config
+// format does not depend on the loader. A test pins the two lists equal.
+export const ACKNOWLEDGEABLE_LOCKFILE_NAMES: readonly string[] = [
+  'npm-shrinkwrap.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+];
+const BLOB_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+// "PATH:BLOBID", split on the LAST colon. PATH has to be one of the root
+// lockfile names exactly, and BLOBID a full lowercase git object id (SHA-1
+// or SHA-256). Anything else is refused as invalid config rather than
+// read as an acknowledgement that matches nothing, or worse, something.
+function isValidLockfileAcknowledgement(entry: string): boolean {
+  const separator = entry.lastIndexOf(':');
+  if (separator <= 0) {
+    return false;
+  }
+  return (
+    ACKNOWLEDGEABLE_LOCKFILE_NAMES.includes(entry.slice(0, separator)) &&
+    BLOB_ID.test(entry.slice(separator + 1))
+  );
+}
+
+// A "denyUnreadAcknowledged" entry: "PATH:BLOBID", split on the LAST colon,
+// where PATH is a "/"-separated repository path with no empty, "." or ".."
+// segment whose file name is one of the lockfile names above, and BLOBID a
+// full lowercase git object id. It accepts one exact set of bytes of one
+// lockfile the deny list cannot read, so changed bytes are a gap again.
+function isValidDenyUnreadAcknowledgement(entry: string): boolean {
+  const separator = entry.lastIndexOf(':');
+  if (separator <= 0) {
+    return false;
+  }
+  const filePath = entry.slice(0, separator);
+  const segments = filePath.split('/');
+  return (
+    !filePath.includes('\\') &&
+    segments.every((segment) => segment !== '' && segment !== '.' && segment !== '..') &&
+    ACKNOWLEDGEABLE_LOCKFILE_NAMES.includes(segments[segments.length - 1]) &&
+    BLOB_ID.test(entry.slice(separator + 1))
+  );
+}
 
 // Exported so the CLI can validate --fail-on against the exact same set
 // this file checks a config's "failOn" key against. Two independently
@@ -85,6 +157,11 @@ const DANGEROUS_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor',
 // spreading `{...DEFAULT_CONFIG}` only copies the top-level object, not
 // the arrays and the extraAliases object nested inside it. A factory
 // returns a fresh set of empty collections on every call instead.
+// The floor issue #58 asks for by default: aligned with a commonly used
+// Dependabot minimum-release-age cooldown, and overridable per repository
+// via "minAgeDays" for a project that runs a different one.
+export const DEFAULT_MIN_AGE_DAYS = 7;
+
 function defaultConfig(): ResolvedConfig {
   return {
     failOn: 'medium',
@@ -94,7 +171,29 @@ function defaultConfig(): ResolvedConfig {
     extraAliases: {},
     ignorePaths: [],
     online: false,
+    minAgeDays: DEFAULT_MIN_AGE_DAYS,
+    minAgeAllow: [],
+    acknowledgedLockfiles: [],
+    deny: [],
+    denyUnreadAcknowledged: [],
   };
+}
+
+function validateDenyUnreadAcknowledged(value: unknown, label: string): string[] {
+  if (!isStringArray(value)) {
+    throw new DepGuardError(`${label}: "denyUnreadAcknowledged" must be an array of strings`, 'config-invalid');
+  }
+  for (const entry of value) {
+    if (!isValidDenyUnreadAcknowledgement(entry)) {
+      throw new DepGuardError(
+        `${label}: "denyUnreadAcknowledged" entry "${entry}" must be "PATH:BLOBID", where PATH is a repository ` +
+          `path to a lockfile (${ACKNOWLEDGEABLE_LOCKFILE_NAMES.join(', ')}) with no empty, "." or ".." part and ` +
+          'BLOBID is a full lowercase git blob id',
+        'config-invalid'
+      );
+    }
+  }
+  return value;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -114,7 +213,7 @@ function isStringArray(value: unknown): value is string[] {
 function parseJsonConfig(content: string, label: string): Record<string, unknown> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = JSON.parse(withoutByteOrderMark(content));
   } catch {
     throw new DepGuardError(`${label}: not valid JSON`, 'config-invalid');
   }
@@ -143,6 +242,46 @@ function readJsonFile(filePath: string, label: string): Record<string, unknown> 
   return parseJsonConfig(content, label);
 }
 
+// An exact release, never a range: digits only in each of the three core
+// fields (no leading zeros are refused here -- that stricter rule belongs
+// to whoever mints a version, not to whoever names one that already
+// exists), an optional dot-separated prerelease, and an optional
+// dot-separated build metadata tag, per semver's own grammar. No leading
+// operator (`^`, `~`, `>=`), no `x`/`*` wildcard segment, and no space --
+// which also refuses a hyphen RANGE ("1.0.0 - 2.0.0") for free, since a
+// range's two endpoints are joined by whitespace around the hyphen and this
+// pattern admits none. A bare hyphen inside a prerelease identifier
+// ("1.0.0-beta-2") is untouched by that and stays valid, as it must: it
+// still names one exact release.
+const EXACT_VERSION_PATTERN =
+  /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function isExactVersion(version: string): boolean {
+  return EXACT_VERSION_PATTERN.test(version.trim());
+}
+
+// Split the way delta.ts's versionRangeOf splits an alias target ("npm:" +
+// name + "@" + range): the LAST "@" is the separator, and it has to sit
+// past index 0 so a scoped name's own leading "@" ("@scope/pkg") is never
+// mistaken for it. A "minAgeAllow" entry with no version half at all --
+// just a bare package name -- is exactly the much bigger door the field
+// comment on ResolvedConfig.minAgeAllow warns against (silencing every
+// future version of a name, not one reviewed release), so it is rejected
+// here rather than accepted and silently matching nothing at check time.
+// The version half also has to be an EXACT version, not a semver range:
+// "foo@^1.2.3" or "foo@1.x" would silence every future release matching
+// that range too, the identical much-bigger-door problem a bare name has,
+// just spelled with a version-shaped suffix instead of no suffix at all.
+function isValidNameAtVersionEntry(entry: string): boolean {
+  const separator = entry.lastIndexOf('@');
+  if (separator <= 0) {
+    return false;
+  }
+  const name = entry.slice(0, separator);
+  const version = entry.slice(separator + 1);
+  return name.trim().length > 0 && isExactVersion(version);
+}
+
 function validateExtraAliases(value: unknown, label: string): Record<string, string[]> {
   if (!isPlainObject(value)) {
     throw new DepGuardError(`${label}: "extraAliases" must be an object`, 'config-invalid');
@@ -162,6 +301,183 @@ function validateExtraAliases(value: unknown, label: string): Record<string, str
     }
     result[key] = targets;
   }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// The deny list (issue 137, checks/deny.ts)
+
+const DENY_ENTRY_FIELDS: ReadonlySet<string> = new Set(['name', 'reason', 'versions', 'reviewBy']);
+const DENY_ENTRY_SHAPE = '{ "name": "<package>", "reason": "<why>" }';
+const MAX_DENY_REASON_LENGTH = 300;
+const MAX_NPM_NAME_LENGTH = 214;
+// One npm name segment: the characters npm names are written in. Case is
+// allowed (names from before the lowercase rule still install) and compared
+// case-insensitively at match time.
+const NPM_NAME_SEGMENT = '[A-Za-z0-9._~-]+';
+const DENY_NPM_NAME = new RegExp(`^(?:@${NPM_NAME_SEGMENT}/)?${NPM_NAME_SEGMENT}$`);
+// A string shaped like one npm package name: an optional scope and a name,
+// each in the characters above, at most 214 characters in all. Shape only:
+// it does not say the package exists. The deny list reads an entry's name
+// with it, the typosquat check reads a parent taken from a lockfile path
+// with it before naming that parent in a finding, and the name checks read
+// an alias's dependency key with it before quoting that key
+// (checks/candidates.ts, aliasedByClause).
+export function isNpmPackageNameShape(name: string): boolean {
+  return name.length <= MAX_NPM_NAME_LENGTH && DENY_NPM_NAME.test(name);
+}
+// "@scope/*", the only wildcard, the same form an allow entry takes.
+const DENY_SCOPE_WILDCARD = new RegExp(`^@${NPM_NAME_SEGMENT}/\\*$`);
+export const DENY_PYPI_PREFIX = 'pypi:';
+const CALENDAR_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+// A YYYY-MM-DD string that names a real calendar date: 2027-02-30 and
+// 2027-02-29 are refused, 2028-02-29 is not.
+function isCalendarDate(value: string): boolean {
+  const match = CALENDAR_DATE.exec(value);
+  if (match === null) {
+    return false;
+  }
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+// The deny entry name, checked as written: an exact npm name of at most 214
+// characters, "@scope/*", or "pypi:" and a valid Python project name.
+function isValidDenyName(name: string): boolean {
+  if (name.startsWith(DENY_PYPI_PREFIX)) {
+    const project = name.slice(DENY_PYPI_PREFIX.length);
+    return project.length > 0 && project.trim() === project && isValidPythonName(project);
+  }
+  if (DENY_SCOPE_WILDCARD.test(name)) {
+    return true;
+  }
+  return isNpmPackageNameShape(name);
+}
+
+/**
+ * The identity of a deny entry: its name in the form names are compared in
+ * (lowercase for npm, "pypi:" plus the PEP 503 form for Python) and its
+ * sorted versions. Two entries with the same key are duplicates, and are
+ * refused, so every entry has its own signal and fingerprint. The same key
+ * is what the comparison-side union and the lift proposals pair entries by.
+ */
+export function denyEntryKey(entry: Pick<DenyEntry, 'name' | 'versions'>): string {
+  return JSON.stringify([normalizedDenyName(entry.name), denyVersionsKey(entry.versions)]);
+}
+
+// A deny entry's name in the form it is compared in.
+export function normalizedDenyName(name: string): string {
+  return name.startsWith(DENY_PYPI_PREFIX)
+    ? `${DENY_PYPI_PREFIX}${normalizePypiName(name.slice(DENY_PYPI_PREFIX.length))}`
+    : name.toLowerCase();
+}
+
+function denyVersionsKey(versions: readonly string[] | undefined): string[] {
+  return versions === undefined ? [] : [...new Set(versions.map((version) => version.trim()))].sort();
+}
+
+/**
+ * The checks a reviewed list entry shares with any other list of the same
+ * kind: a reason a reader can print, and an optional review date. Kept apart
+ * from the deny-specific checks so that issue 87's allow entries, when they
+ * land, use the same field names and the same refusals.
+ */
+function validateReviewedEntry(entry: Record<string, unknown>, where: string): { reason: string; reviewBy?: string } {
+  const { reason, reviewBy } = entry;
+  if (typeof reason !== 'string' || reason.trim().length === 0) {
+    throw new DepGuardError(`${where}: "reason" is required and must be a non-empty string`, 'config-invalid');
+  }
+  const trimmed = reason.trim();
+  if (trimmed.length > MAX_DENY_REASON_LENGTH) {
+    throw new DepGuardError(
+      `${where}: "reason" is ${trimmed.length} characters; at most ${MAX_DENY_REASON_LENGTH} are allowed`,
+      'config-invalid'
+    );
+  }
+  if (hasControlCharacter(trimmed)) {
+    throw new DepGuardError(
+      `${where}: "reason" carries a control, bidi or zero-width character, which a report cannot print safely`,
+      'config-invalid'
+    );
+  }
+  if (reviewBy === undefined) {
+    return { reason: trimmed };
+  }
+  if (typeof reviewBy !== 'string' || !isCalendarDate(reviewBy)) {
+    throw new DepGuardError(`${where}: "reviewBy" must be a real calendar date written YYYY-MM-DD`, 'config-invalid');
+  }
+  return { reason: trimmed, reviewBy };
+}
+
+// Validates the "deny" value. Every refusal is config-invalid with its own
+// message, so a typo fails loudly instead of quietly widening or narrowing
+// a ban.
+function validateDeny(value: unknown, label: string): DenyEntry[] {
+  if (!Array.isArray(value)) {
+    throw new DepGuardError(`${label}: "deny" must be an array of entries shaped ${DENY_ENTRY_SHAPE}`, 'config-invalid');
+  }
+  const result: DenyEntry[] = [];
+  const seen = new Map<string, number>();
+  value.forEach((raw: unknown, index) => {
+    const where = `${label}: "deny" entry ${index + 1}`;
+    if (typeof raw === 'string') {
+      throw new DepGuardError(
+        `${where} is the string "${raw.slice(0, MAX_NPM_NAME_LENGTH)}"; an entry is an object shaped ${DENY_ENTRY_SHAPE}`,
+        'config-invalid'
+      );
+    }
+    if (!isPlainObject(raw)) {
+      throw new DepGuardError(`${where} must be an object shaped ${DENY_ENTRY_SHAPE}`, 'config-invalid');
+    }
+    for (const field of Object.keys(raw)) {
+      if (!DENY_ENTRY_FIELDS.has(field)) {
+        throw new DepGuardError(
+          `${where}: unknown field "${field}"; an entry has name, reason, versions and reviewBy only`,
+          'config-invalid'
+        );
+      }
+    }
+    if (typeof raw.name !== 'string' || !isValidDenyName(raw.name)) {
+      throw new DepGuardError(
+        `${where}: "name" must be an exact npm name, "@scope/*", or "pypi:" and a Python project name`,
+        'config-invalid'
+      );
+    }
+    const name = raw.name;
+    const reviewed = validateReviewedEntry(raw, where);
+    const entry: DenyEntry = { name, reason: reviewed.reason };
+    if (raw.versions !== undefined) {
+      if (name.startsWith(DENY_PYPI_PREFIX)) {
+        throw new DepGuardError(`${where}: "versions" is for npm entries only; a "pypi:" entry bans every version`, 'config-invalid');
+      }
+      if (
+        !Array.isArray(raw.versions) ||
+        raw.versions.length === 0 ||
+        !raw.versions.every((version) => typeof version === 'string' && isExactVersion(version))
+      ) {
+        throw new DepGuardError(
+          `${where}: "versions" must be a non-empty array of exact versions, never a range`,
+          'config-invalid'
+        );
+      }
+      entry.versions = (raw.versions as string[]).map((version) => version.trim());
+    }
+    if (reviewed.reviewBy !== undefined) {
+      entry.reviewBy = reviewed.reviewBy;
+    }
+    const key = denyEntryKey(entry);
+    const earlier = seen.get(key);
+    if (earlier !== undefined) {
+      throw new DepGuardError(
+        `${where} is a duplicate of entry ${earlier} (the same name and the same versions); keep one`,
+        'config-invalid'
+      );
+    }
+    seen.set(key, index + 1);
+    result.push(entry);
+  });
   return result;
 }
 
@@ -222,7 +538,189 @@ function validateSection(raw: Record<string, unknown>, label: string): Partial<R
     result.extraAliases = validateExtraAliases(raw.extraAliases, label);
   }
 
+  if (raw.minAgeDays !== undefined) {
+    // An integer floor, and non-negative: 0 is meaningful (issue #58 --
+    // "only future-dated publishes are refused"), but a negative number
+    // would flag nothing yet still read as configured, silently
+    // disagreeing with a repository's own Dependabot cooldown rather than
+    // failing loudly the way a garbage value should.
+    if (
+      typeof raw.minAgeDays !== 'number' ||
+      !Number.isInteger(raw.minAgeDays) ||
+      raw.minAgeDays < 0
+    ) {
+      throw new DepGuardError(`${label}: "minAgeDays" must be a non-negative integer`, 'config-invalid');
+    }
+    result.minAgeDays = raw.minAgeDays;
+  }
+
+  // The per-run online wall-clock budget (issue #75), in milliseconds.
+  // Unset (rather than defaulted here) so scan.ts can tell "this repository
+  // has no opinion" apart from an explicit override of any value, including
+  // one that happens to match a default -- resolveOnlineBudgetMs is what
+  // picks between the hook default and the much larger pull-request default
+  // when this is absent. Validated the same way minAgeDays is: a
+  // non-negative integer, with 0 meaning "no online time at all" (the same
+  // meaning createOnlineDeadline already gives a zero budget), not a
+  // silently-ignored garbage value.
+  if (raw.onlineBudgetMs !== undefined) {
+    if (
+      typeof raw.onlineBudgetMs !== 'number' ||
+      !Number.isInteger(raw.onlineBudgetMs) ||
+      raw.onlineBudgetMs < 0
+    ) {
+      throw new DepGuardError(`${label}: "onlineBudgetMs" must be a non-negative integer`, 'config-invalid');
+    }
+    result.onlineBudgetMs = raw.onlineBudgetMs;
+  }
+
+  if (raw.onlineUnchecked !== undefined) {
+    if (typeof raw.onlineUnchecked !== 'string' || !ONLINE_UNCHECKED_VALUES.has(raw.onlineUnchecked)) {
+      throw new DepGuardError(
+        `${label}: "onlineUnchecked" must be one of ${[...ONLINE_UNCHECKED_VALUES].join(', ')}`,
+        'config-invalid'
+      );
+    }
+    result.onlineUnchecked = raw.onlineUnchecked as 'fail' | 'note';
+  }
+
+  if (raw.minAgeAllow !== undefined) {
+    if (!isStringArray(raw.minAgeAllow)) {
+      throw new DepGuardError(`${label}: "minAgeAllow" must be an array of strings`, 'config-invalid');
+    }
+    for (const entry of raw.minAgeAllow) {
+      if (!isValidNameAtVersionEntry(entry)) {
+        throw new DepGuardError(
+          `${label}: "minAgeAllow" entry "${entry}" must be an exact "name@version" string, with a concrete version rather than a semver range`,
+          'config-invalid'
+        );
+      }
+    }
+    result.minAgeAllow = raw.minAgeAllow;
+  }
+
+  if (raw.acknowledgedLockfiles !== undefined) {
+    if (!isStringArray(raw.acknowledgedLockfiles)) {
+      throw new DepGuardError(`${label}: "acknowledgedLockfiles" must be an array of strings`, 'config-invalid');
+    }
+    for (const entry of raw.acknowledgedLockfiles) {
+      if (!isValidLockfileAcknowledgement(entry)) {
+        throw new DepGuardError(
+          `${label}: "acknowledgedLockfiles" entry "${entry}" must be "LOCKFILE:BLOBID", where LOCKFILE is a ` +
+            `root lockfile name (${ACKNOWLEDGEABLE_LOCKFILE_NAMES.join(', ')}) and BLOBID is a full lowercase ` +
+            'git blob id',
+          'config-invalid'
+        );
+      }
+    }
+    result.acknowledgedLockfiles = raw.acknowledgedLockfiles;
+  }
+
+  if (raw.deny !== undefined) {
+    result.deny = validateDeny(raw.deny, label);
+  }
+
+  if (raw.denyUnreadLockfiles !== undefined) {
+    if (typeof raw.denyUnreadLockfiles !== 'string' || !DENY_UNREAD_LOCKFILES_VALUES.has(raw.denyUnreadLockfiles)) {
+      throw new DepGuardError(
+        `${label}: "denyUnreadLockfiles" must be one of ${[...DENY_UNREAD_LOCKFILES_VALUES].join(', ')}`,
+        'config-invalid'
+      );
+    }
+    result.denyUnreadLockfiles = raw.denyUnreadLockfiles as 'fail' | 'note';
+  }
+
+  if (raw.denyUnreadAcknowledged !== undefined) {
+    result.denyUnreadAcknowledged = validateDenyUnreadAcknowledged(raw.denyUnreadAcknowledged, label);
+  }
+
   return result;
+}
+
+/**
+ * The deny list and its unread-lockfile setting out of one side's two config
+ * texts, read leniently: for a --staged run, whose comparison side is HEAD.
+ * A HEAD config that does not validate must not stop a commit hook (the
+ * commit that fixes the config would be blocked too), so each file's "deny"
+ * array is read entry by entry, every entry that validates is kept, and
+ * whatever could not be read is returned as a problem for a diagnostic.
+ * The overlay is the same shallow one: a local file that sets "deny"
+ * replaces the committed file's list.
+ */
+export function readDenyLeniently(
+  baseText: string | null,
+  localText: string | null,
+  label: string
+): { deny: DenyEntry[]; denyUnreadLockfiles?: 'fail' | 'note'; denyUnreadAcknowledged: string[]; problems: string[] } {
+  const problems: string[] = [];
+  let deny: DenyEntry[] = [];
+  let unread: 'fail' | 'note' | undefined;
+  // Shallow like every key: a local file that sets it replaces the list.
+  let acknowledged: string[] = [];
+  for (const [text, file] of [
+    [baseText, CONFIG_FILE],
+    [localText, LOCAL_CONFIG_FILE],
+  ] as const) {
+    if (text === null) {
+      continue;
+    }
+    const where = `${label}:${file}`;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = parseJsonConfig(text, where);
+    } catch (error) {
+      problems.push((error as Error).message);
+      continue;
+    }
+    if (parsed.deny !== undefined) {
+      if (!Array.isArray(parsed.deny)) {
+        problems.push(`${where}: "deny" is not an array`);
+      } else {
+        const kept: DenyEntry[] = [];
+        const keys = new Set<string>();
+        for (const raw of parsed.deny as unknown[]) {
+          try {
+            const [entry] = validateDeny([raw], where);
+            const key = denyEntryKey(entry);
+            if (!keys.has(key)) {
+              keys.add(key);
+              kept.push(entry);
+            }
+          } catch (error) {
+            problems.push((error as Error).message);
+          }
+        }
+        deny = kept;
+      }
+    }
+    if (parsed.denyUnreadLockfiles !== undefined) {
+      if (typeof parsed.denyUnreadLockfiles === 'string' && DENY_UNREAD_LOCKFILES_VALUES.has(parsed.denyUnreadLockfiles)) {
+        unread = parsed.denyUnreadLockfiles as 'fail' | 'note';
+      } else {
+        problems.push(`${where}: "denyUnreadLockfiles" is not one of ${[...DENY_UNREAD_LOCKFILES_VALUES].join(', ')}`);
+      }
+    }
+    if (parsed.denyUnreadAcknowledged !== undefined) {
+      if (!isStringArray(parsed.denyUnreadAcknowledged)) {
+        problems.push(`${where}: "denyUnreadAcknowledged" is not an array of strings`);
+        acknowledged = [];
+      } else {
+        acknowledged = parsed.denyUnreadAcknowledged.filter((entry) => {
+          const valid = isValidDenyUnreadAcknowledgement(entry);
+          if (!valid) {
+            problems.push(`${where}: "denyUnreadAcknowledged" entry "${entry}" is not "PATH:BLOBID" on a lockfile path`);
+          }
+          return valid;
+        });
+      }
+    }
+  }
+  return {
+    deny,
+    ...(unread === undefined ? {} : { denyUnreadLockfiles: unread }),
+    denyUnreadAcknowledged: acknowledged,
+    problems,
+  };
 }
 
 // Reads .dep-guard.json, then overlays .dep-guard.local.json on top of it.

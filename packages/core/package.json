@@ -1,6 +1,6 @@
 {
   "name": "@vaultcompass/dep-guard-core",
-  "version": "0.7.0",
+  "version": "0.23.1",
   "type": "module",
   "description": "Offline dependency-risk engine: diffs a manifest/lockfile change and scores it for typosquats, lockfile tampering, install-script acquisition, and hallucinated package names.",
   "license": "MIT",
@@ -41,6 +41,7 @@
     "prepublishOnly": "tsc -b"
   },
   "dependencies": {
-    "yaml": "^2.9.0"
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1"
   }
 }

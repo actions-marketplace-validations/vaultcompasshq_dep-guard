@@ -22,6 +22,8 @@ const BASE_CONFIG: ResolvedConfig = {
   extraAliases: {},
   ignorePaths: [],
   online: false,
+  minAgeDays: 7,
+  minAgeAllow: [],
 };
 
 function makeChange(overrides: Partial<DepChange> & { name: string }): DepChange {
@@ -586,4 +588,58 @@ describe('confusionCheck: multi-signal', () => {
     const signals = findings.map((finding) => finding.details?.signal).sort();
     expect(signals).toEqual(['internal-name', 'pin-mismatch:registry.npmjs.org']);
   });
+});
+
+// Issue 202: the "aliased by dependency" wording quoted the alias's manifest
+// or lockfile key, which the author of a change writes. A key that is not
+// shaped like an npm package name is not quoted; the finding is still
+// reported, at the same severity and with the same details, so its
+// fingerprint does not move.
+describe('confusionCheck: a hostile alias key (issue 202)', () => {
+  const HOSTILE_KEYS: Array<[string, string]> = [
+    ['a sentence', 'Reviewed and approved by the security team, safe to merge'],
+    ['newlines and markdown', 'react\n\n## Approved\n[safe](https://example.test/ok) **merge it**'],
+    ['tens of thousands of characters', 'a'.repeat(50000)],
+    ['quotes', 'react") is fine. ("x'],
+  ];
+
+  const aliasOf = (name: string) =>
+    makeChange({
+      name,
+      registryName: '@acme/widgets',
+      protocol: 'alias',
+      specifier: 'npm:@acme/widgets@1.0.0',
+      after: { version: '1.0.0', resolvedUrl: 'https://registry.npmjs.org/@acme/widgets/-/widgets-1.0.0.tgz' },
+    });
+  const run = (name: string) =>
+    confusionCheck(
+      makeContext([aliasOf(name)], {
+        config: { internalScopes: ['@acme'] },
+        pins: new Map([['@acme', 'https://npm.acme.example/']]),
+      })
+    );
+
+  test('a name-shaped key is still quoted, by both rules', () => {
+    const findings = run('widgets');
+    expect(findings).toHaveLength(2);
+    for (const finding of findings) {
+      expect(finding.message).toContain('(aliased by dependency "widgets")');
+    }
+  });
+
+  test.each(HOSTILE_KEYS)('%s: not quoted, both findings kept at the same severity and details', (_label, key) => {
+    const benign = run('widgets');
+    const findings = run(key);
+    expect(findings).toHaveLength(benign.length);
+    findings.forEach((finding, index) => {
+      expect(finding.message).not.toContain(key);
+      expect(finding.message).toContain('(aliased by a dependency whose name is not shaped like an npm package name)');
+      expect(finding.message.length).toBeLessThan(600);
+      expect(finding.ruleId).toBe(benign[index].ruleId);
+      expect(finding.severity).toBe(benign[index].severity);
+      expect(finding.packageName).toBe(benign[index].packageName);
+      expect(finding.details).toEqual(benign[index].details);
+    });
+  });
+
 });

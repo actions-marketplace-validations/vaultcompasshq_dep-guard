@@ -69,12 +69,28 @@
 // anyway, because "the caller already filtered it" is exactly the kind of
 // second-hand claim docs/INVARIANTS.md's opening warns about, and the cost
 // of being wrong is a private name leaving the machine.
+//
+// internalScopes/internalPrefixes is a name-shaped declaration a user has
+// to remember to configure, and it is not the only source of truth about
+// which names are private (issue #70): a name whose scope is pinned to a
+// non-public registry in the project's own .npmrc, or that falls under a
+// private project default registry, is the same fact stated a different
+// way, and online/publish-age.ts already honoured it before this check
+// did. registry-scope.ts's isNonPublicName is the shared decision so all
+// three online checks agree; unlike the internal-name guard above, this
+// path IS reachable in production (existenceCheck has no .npmrc-shaped
+// filter of its own), so a skip here is a visible diagnostic
+// (`unknown-package-private-origin-skipped`) rather than a silent drop.
 
 import type { CheckContext } from '../checks/types.js';
 import { isInternalName } from '../checks/allow.js';
+import { boundedNpmErrorText, quotedNpmName } from '../quoting.js';
 import type { Diagnostic, Finding } from '../types.js';
 import type { OnlineDeadline } from './deadline.js';
 import { ONLINE_DEADLINE_CODE, deadlineDiagnosticMessage } from './deadline.js';
+import { npmLinkConfirmed, npmLocalReason, withholdLocalName } from './local-names.js';
+import { isNonPublicName } from './registry-scope.js';
+import { unreachable, type UncheckedSink } from './unchecked.js';
 
 // The facts this check needs about a 200 from the registry. Deliberately
 // NOT `{ createdAt }`: a creation date cannot distinguish a real package
@@ -119,6 +135,9 @@ type OnlineResolution =
   | 'registry-absent'
   | 'unreachable'
   | 'deadline-exceeded'
+  // The repository defines the name itself, so it was never sent
+  // (online/local-names.ts). The finding keeps its offline severity.
+  | 'local-name'
   // The three "200, but not a usable package" answers. Each keeps the
   // finding exactly as the offline check made it, and each says which
   // kind of 200 it was, because they mean different things to a reader:
@@ -151,13 +170,14 @@ function recordResolution(
   finding.details = details;
 }
 
-function registryPresentMessage(name: string, corpusBuiltAt: unknown): string {
+// `quotedName` is the name as the message prints it (quoting.ts).
+function registryPresentMessage(quotedName: string, corpusBuiltAt: unknown): string {
   const corpusNote =
     typeof corpusBuiltAt === 'string' && corpusBuiltAt.length > 0
       ? ` built ${corpusBuiltAt}`
       : '';
   return (
-    `"${name}" is not in the known-package corpus${corpusNote}, but the npm registry ` +
+    `${quotedName} is not in the known-package corpus${corpusNote}, but the npm registry ` +
     'confirms the name exists and has a published version, so the corpus simply predates ' +
     'this package. Reported at low severity rather than dropped: existing on npm is not ' +
     'the same as being the package you meant, and the typosquat and registered-squat rules ' +
@@ -165,13 +185,13 @@ function registryPresentMessage(name: string, corpusBuiltAt: unknown): string {
   );
 }
 
-function registryAbsentMessage(name: string, corpusBuiltAt: unknown): string {
+function registryAbsentMessage(quotedName: string, corpusBuiltAt: unknown): string {
   const corpusNote =
     typeof corpusBuiltAt === 'string' && corpusBuiltAt.length > 0
       ? ` It is also absent from the known-package corpus built ${corpusBuiltAt}.`
       : '';
   return (
-    `"${name}" does not exist on the npm registry: the registry was queried directly ` +
+    `${quotedName} does not exist on the npm registry: the registry was queried directly ` +
     `for this name and answered 404.${corpusNote} A name that is on no registry cannot ` +
     'be installed, so this is a hallucinated or mistyped dependency rather than a ' +
     'package that is merely newer than the corpus.'
@@ -192,13 +212,55 @@ export async function resolveUnknownPackages(
   ctx: CheckContext,
   deps: UnknownPackageDeps,
   diagnostics: Diagnostic[],
-  deadline: OnlineDeadline
+  deadline: OnlineDeadline,
+  unchecked: UncheckedSink = () => {}
 ): Promise<Omit<Finding, 'fingerprint'>[]> {
-  const candidates = findings.filter(
-    (f) =>
-      f.ruleId === 'unknown-package' &&
-      !isInternalName(f.packageName, ctx.config.internalScopes, ctx.config.internalPrefixes)
-  );
+  const candidates: Omit<Finding, 'fingerprint'>[] = [];
+  for (const finding of findings) {
+    if (finding.ruleId !== 'unknown-package') {
+      continue;
+    }
+    // A Python name is never sent to the npm registry. None reaches here
+    // today (the PyPI step runs after this one), and the guard keeps it so
+    // if the order ever changes.
+    if (finding.details?.ecosystem === 'pypi') {
+      continue;
+    }
+    if (isInternalName(finding.packageName, ctx.config.internalScopes, ctx.config.internalPrefixes)) {
+      continue;
+    }
+    if (isNonPublicName(ctx, finding.packageName)) {
+      // Visible, not silent: unlike the internalScopes/internalPrefixes
+      // filter above, a real manifest-declared scope pinned to a private
+      // registry reaches this branch in production, so the skip has to say
+      // so -- the same "a suppressed decision must be reported" rule
+      // publish-age's own private-origin skip follows.
+      diagnostics.push({
+        code: 'unknown-package-private-origin-skipped',
+        message:
+          `${CHECK_LABEL}: ${quotedNpmName(ctx.delta, finding.packageName)} is declared private by the project's .npmrc ` +
+          '(its scope is pinned to another registry, or the default registry is private), so it ' +
+          'was not sent to the registry for resolution',
+      });
+      continue;
+    }
+    // A name the repository defines itself is never sent, and never passes
+    // as checked: the finding keeps its offline severity and the name is
+    // unchecked with the reason local-name.
+    const local = npmLocalReason(ctx, finding.packageName);
+    if (local !== null) {
+      withholdLocalName(ctx, finding.packageName, 'npm', 'unknown-package', local, diagnostics, unchecked, {
+        npmLink: npmLinkConfirmed(ctx, finding.manifestPath, finding.packageName),
+      });
+      recordResolution(
+        finding,
+        'local-name',
+        `this repository defines the name (${local}), so it was not sent to the registry`
+      );
+      continue;
+    }
+    candidates.push(finding);
+  }
   if (candidates.length === 0) {
     return findings;
   }
@@ -229,6 +291,7 @@ export async function resolveUnknownPackages(
     // is the same outcome a network failure produces.
     if (deadline.expired()) {
       skippedByDeadline += group.length;
+      unchecked({ name, ecosystem: 'npm', step: 'unknown-package', reason: 'budget' });
       for (const finding of group) {
         recordResolution(
           finding,
@@ -244,13 +307,15 @@ export async function resolveUnknownPackages(
       packument = await deps.fetchPackument(name);
     } catch (err) {
       const reason = (err as Error).message;
+      unchecked(unreachable(name, 'npm', 'unknown-package', err));
       for (const finding of group) {
         recordResolution(finding, 'unreachable', reason);
       }
       diagnostics.push({
         code: 'online-check-unreachable',
         message:
-          `${CHECK_LABEL}: could not reach the npm registry for "${name}" (${reason}); ` +
+          `${CHECK_LABEL}: could not reach the npm registry for ${quotedNpmName(ctx.delta, name)} ` +
+          `(${boundedNpmErrorText(ctx.delta, reason, [name])}); ` +
           `${group.length} finding(s) kept their offline severity`,
       });
       continue;
@@ -288,7 +353,7 @@ export async function resolveUnknownPackages(
       // this subsystem never takes a finding away.
       for (const finding of group) {
         finding.severity = 'low';
-        finding.message = registryPresentMessage(name, finding.details?.corpusBuiltAt);
+        finding.message = registryPresentMessage(quotedNpmName(ctx.delta, name), finding.details?.corpusBuiltAt);
         recordResolution(finding, 'registry-present');
       }
       continue;
@@ -296,7 +361,7 @@ export async function resolveUnknownPackages(
 
     for (const finding of group) {
       finding.severity = 'critical';
-      finding.message = registryAbsentMessage(name, finding.details?.corpusBuiltAt);
+      finding.message = registryAbsentMessage(quotedNpmName(ctx.delta, name), finding.details?.corpusBuiltAt);
       recordResolution(finding, 'registry-absent');
     }
   }

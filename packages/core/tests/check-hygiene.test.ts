@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { hygieneCheck } from '../src/checks/hygiene.js';
+import { fingerprintFinding } from '../src/fingerprint.js';
 import { parseManifest } from '../src/manifest.js';
 import type { CheckContext, ResolvedConfig } from '../src/checks/types.js';
 import type { Corpus } from '../src/corpus.js';
@@ -24,6 +25,8 @@ const BASE_CONFIG: ResolvedConfig = {
   extraAliases: {},
   ignorePaths: [],
   online: false,
+  minAgeDays: 7,
+  minAgeAllow: [],
 };
 
 function makeChange(overrides: Partial<DepChange> & { name: string }): DepChange {
@@ -37,6 +40,9 @@ function makeChange(overrides: Partial<DepChange> & { name: string }): DepChange
     manifestPath: overrides.manifestPath ?? 'package.json',
     before: overrides.before,
     after: overrides.after,
+    ...(overrides.lockfilePath === undefined ? {} : { lockfilePath: overrides.lockfilePath }),
+    ...(overrides.previousSpecifier === undefined ? {} : { previousSpecifier: overrides.previousSpecifier }),
+    ...(overrides.specifierHeld === true ? { specifierHeld: true as const } : {}),
   };
 }
 
@@ -89,6 +95,315 @@ describe('hygieneCheck: flagged specifiers', () => {
   test('a changed dependency with an ordinary bumped range is silent', () => {
     const changes = [makeChange({ name: 'left-pad', kind: 'changed', specifier: '^1.2.0' })];
     expect(hygieneCheck(makeContext(changes))).toEqual([]);
+  });
+
+  test('an unchanged wildcard says the spec did not move and names the resolution that did', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          previousSpecifier: '*',
+          specifierHeld: true,
+          manifestPath: 'packages/app/package.json',
+          lockfilePath: 'pnpm-lock.yaml',
+          before: { version: '1.2.3' },
+          after: { version: '1.2.4' },
+        }),
+      ])
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in packages/app/package.json did not change; pnpm-lock.yaml resolved it from 1.2.3 to 1.2.4.'
+    );
+    expect(findings[0].severity).toBe('medium');
+    const plain = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          manifestPath: 'packages/app/package.json',
+        }),
+      ])
+    );
+    expect(fingerprintFinding(findings[0])).toBe(fingerprintFinding(plain[0]));
+  });
+
+  test('a held wildcard whose hash was removed names that and does not say different bytes', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3', integrity: 'sha512-one' },
+          after: { version: '1.2.3' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json dropped the recorded hash.'
+    );
+    expect(findings[0].message).not.toContain('different bytes');
+  });
+
+  test('a held wildcard whose hash was recorded names that and does not say different bytes', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3' },
+          after: { version: '1.2.3', integrity: 'sha512-one' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json recorded a hash.'
+    );
+  });
+
+  test('a held wildcard rehashed upward names that and does not say different bytes', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3', integrity: 'sha1-one' },
+          after: { version: '1.2.3', integrity: 'sha512-two' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json rehashed it upward.'
+    );
+  });
+
+  test('a held wildcard resolved to a weaker hash names that and does not say different bytes', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3', integrity: 'sha512-one' },
+          after: { version: '1.2.3', integrity: 'sha1-two' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json resolved it to a weaker hash.'
+    );
+  });
+
+  test('a held wildcard with an unreadable hash names a different hash', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3', integrity: 'sha512-one' },
+          after: { version: '1.2.3', integrity: 'not-a-hash' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json resolved it to a different hash.'
+    );
+    expect(findings[0].message).not.toContain('different bytes');
+  });
+
+  test.each([
+    ['a second, weaker hash recorded beside an unchanged one', 'sha512-one', 'sha512-one sha1-two'],
+    ['a weaker hash dropped from beside an unchanged one', 'sha1-two sha512-one', 'sha512-one'],
+    ['the same two hashes in another order', 'sha1-two sha512-one', 'sha512-one sha1-two'],
+    ['the same two hashes spaced differently', 'sha1-two sha512-one', 'sha1-two  sha512-one'],
+  ])('a held wildcard with %s does not say different bytes', (_name, before, after) => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3', integrity: before },
+          after: { version: '1.2.3', integrity: after },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json recorded the hash differently.'
+    );
+  });
+
+  test('a held wildcard whose strongest digest differs beside an unchanged weaker one says different bytes', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3', integrity: 'sha1-two sha512-one' },
+          after: { version: '1.2.3', integrity: 'sha1-two sha512-three' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toContain('package-lock.json resolved it to different bytes.');
+  });
+
+  test('an unchanged wildcard whose versions match says the lockfile resolved different bytes', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          previousSpecifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3', integrity: 'sha512-one' },
+          after: { version: '1.2.3', integrity: 'sha512-two' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json resolved it to different bytes.'
+    );
+  });
+
+  test('a held wildcard with a version recorded on only one side names that', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: { integrity: 'sha512-same', resolvedUrl: 'https://registry.npmjs.org/left-pad/-/left-pad-1.2.3.tgz' },
+          after: {
+            version: '1.2.3',
+            integrity: 'sha512-same',
+            resolvedUrl: 'https://registry.npmjs.org/left-pad/-/left-pad-1.2.3.tgz',
+          },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json resolved it from no recorded version to 1.2.3.'
+    );
+  });
+
+  test('a held wildcard whose integrity and resolved URL both moved names both', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          lockfilePath: 'package-lock.json',
+          before: {
+            version: '1.2.3',
+            integrity: 'sha512-one',
+            resolvedUrl: 'https://registry.npmjs.org/left-pad/-/left-pad-1.2.3.tgz',
+          },
+          after: {
+            version: '1.2.3',
+            integrity: 'sha512-two',
+            resolvedUrl: 'https://registry.example/left-pad/-/left-pad-1.2.3.tgz',
+          },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe(
+      '"left-pad" is specified as "*", which pins no version at all. ' +
+        'The spec in package.json did not change; package-lock.json resolved it to different bytes and a different URL.'
+    );
+  });
+
+  test('matching specifier text without the held-spec decision keeps the original sentence', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          previousSpecifier: '*',
+          lockfilePath: 'package-lock.json',
+          before: {
+            version: '1.2.3',
+            integrity: 'sha512-same',
+            resolvedUrl: 'https://registry.npmjs.org/left-pad/-/left-pad-1.2.3.tgz',
+          },
+          after: {
+            version: '1.2.3',
+            integrity: 'sha512-same',
+            resolvedUrl: 'https://registry.example/left-pad/-/left-pad-1.2.3.tgz',
+          },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe('"left-pad" is specified as "*", which pins no version at all.');
+  });
+
+  test('an added wildcard keeps the original sentence even when the selected version moved', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'added',
+          specifier: '*',
+          previousSpecifier: '*',
+          before: { version: '1.2.3' },
+          after: { version: '1.2.4' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe('"left-pad" is specified as "*", which pins no version at all.');
+  });
+
+  test('a spec rewritten to a wildcard keeps the original sentence', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          previousSpecifier: '^1.2.3',
+          before: { version: '1.2.3' },
+          after: { version: '1.2.4' },
+        }),
+      ])
+    );
+    expect(findings[0].message).toBe('"left-pad" is specified as "*", which pins no version at all.');
   });
 });
 
@@ -253,6 +568,36 @@ describe('hygieneCheck: severity by dependency section', () => {
   test('a wildcard in devDependencies is low', () => {
     const changes = [makeChange({ name: 'left-pad', specifier: '*', depType: 'devDependencies' })];
     expect(hygieneCheck(makeContext(changes))[0].severity).toBe('low');
+  });
+
+  test('a later section that wins the collapse uses that section sentence', () => {
+    const findings = hygieneCheck(
+      makeContext([
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          specifierHeld: true,
+          depType: 'devDependencies',
+          lockfilePath: 'package-lock.json',
+          before: { version: '1.2.3' },
+          after: { version: '1.2.4' },
+        }),
+        makeChange({
+          name: 'left-pad',
+          kind: 'changed',
+          specifier: '*',
+          previousSpecifier: '^1.0.0',
+          depType: 'optionalDependencies',
+          before: { version: '1.2.3' },
+          after: { version: '1.2.4' },
+        }),
+      ])
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0].severity).toBe('medium');
+    expect(findings[0].details).toMatchObject({ depType: 'optionalDependencies', specifier: '*' });
+    expect(findings[0].message).toBe('"left-pad" is specified as "*", which pins no version at all.');
   });
 
   test('one name in two sections is reported at the more severe of the two, whichever arrives first', () => {

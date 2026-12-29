@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { renderSarif, SARIF_FINGERPRINT_KEY, SARIF_RULE_NAMESPACE } from '../src/output-sarif.js';
 import type { Finding, ScanResult, Severity } from '@vaultcompass/dep-guard-core';
 
@@ -25,6 +27,7 @@ function scanResult(findings: Finding[], overrides: Partial<ScanResult['run']> =
     findings,
     suppressed: 0,
     ignored: 0,
+    ignoreKept: 0,
     allowed: 0,
     allowedNames: [],
     run: {
@@ -35,6 +38,31 @@ function scanResult(findings: Finding[], overrides: Partial<ScanResult['run']> =
       corpusBuiltAt: '2026-01-01',
       lockfileFormat: 'npm',
       diagnostics: [],
+      online: {
+        enabled: false,
+        budgetMs: 0,
+        lookupsAttempted: 0,
+        cacheHits: 0,
+        lookupsSkippedByDeadline: 0,
+        deadlineExceeded: false,
+      },
+      ecosystems: {
+        npm: { manifests: 1, candidates: 0, checked: 0, notChecked: { privateScope: 0 }, lockfile: 'read', notParsed: 0 },
+        go: { files: 0 },
+        pypi: {
+          requirements: 0,
+          pinned: 0,
+          notParsed: 0,
+          manifests: 0,
+          lockfiles: 0,
+          candidates: 0,
+          existenceChecked: 0,
+          resemblanceChecked: 0,
+          notChecked: { offline: 0, budget: 0, unreachable: 0, privateIndex: 0, internal: 0, localName: 0, lockfileUnreadable: 0 },
+          excluded: { url: 0, vcs: 0, path: 0, editable: 0, constraint: 0, self: 0, invalidName: 0, unrecognised: 0 },
+        },
+      },
+      manifests: { found: 1, judged: 1, ignored: 0, notJudged: { count: 0, paths: [] } },
       ...overrides,
     },
     exitCode: 0,
@@ -103,6 +131,7 @@ describe('renderSarif: the envelope', () => {
     expect(withCounts.runs[0].properties).toEqual({
       suppressed: 2,
       ignored: 3,
+      ignoreKept: 0,
       allowed: 1,
       allowedNames: ['@acme/thing'],
     });
@@ -110,6 +139,7 @@ describe('renderSarif: the envelope', () => {
     expect(parse(scanResult([])).runs[0].properties).toEqual({
       suppressed: 0,
       ignored: 0,
+      ignoreKept: 0,
       allowed: 0,
       allowedNames: [],
     });
@@ -130,6 +160,21 @@ describe('renderSarif: the envelope', () => {
     for (const result of sarif.runs[0].results) {
       expect(declared.has(result.ruleId)).toBe(true);
     }
+  });
+
+  // Every member of core's RuleId union, read from its source so a rule added
+  // there cannot be missing here, and the two source rules worded apart.
+  test('the declared rules are exactly the rule ids core can report', () => {
+    const types = readFileSync(fileURLToPath(new URL('../../core/src/types.ts', import.meta.url)), 'utf8');
+    const union = /export type RuleId =([^;]+);/.exec(types)?.[1] ?? '';
+    const ruleIds = [...union.matchAll(/'([^']+)'/g)].map((match) => match[1]);
+    expect(ruleIds).toContain('non-registry-source');
+
+    const { rules } = parse(scanResult([])).runs[0].tool.driver;
+    expect(rules.map((rule) => rule.id).sort()).toEqual(ruleIds.map((id) => `dep-guard/${id}`).sort());
+    const described = new Map(rules.map((rule) => [rule.id, rule.shortDescription.text]));
+    expect(described.get('dep-guard/non-registry-source')).toContain('manifest');
+    expect(described.get('dep-guard/lockfile-tamper')).toContain('lockfile entry');
   });
 });
 

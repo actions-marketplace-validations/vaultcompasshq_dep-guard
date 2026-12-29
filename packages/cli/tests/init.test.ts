@@ -120,7 +120,7 @@ function huskyRepo(): string {
 
 function trackedHuskyHookPath(dir: string): string {
   // git resolves symlinks in "rev-parse --show-toplevel" (on macOS,
-  // /var/folders/... vs /private/var/folders/...), and hookPath is built
+  // /var is a link to its /private counterpart), and hookPath is built
   // from that resolved root, so this compares like for like.
   return path.join(realpathSync(dir), '.husky', 'pre-commit');
 }
@@ -793,6 +793,31 @@ describe('the generated hook, run under /bin/sh', () => {
     const notRun = runHookUnderErrexit(nativeHookPath(dir), makeStubBin(2));
     expect(notRun.status).toBe(2);
     expect(notRun.stderr).toContain('commit blocked');
+  });
+
+  test('a blocked commit says what to do next and never offers --no-verify', () => {
+    // The 2026-12-09 design audit: the hook text offered
+    // "git commit --no-verify" as the way past a block. A gate should name
+    // the remedy (fix it, or allow a package you have checked), not the
+    // bypass. Exit 2 means nothing was checked, so it must not suggest
+    // allowing a package either.
+    const dir = initRepo();
+    install(dir);
+
+    const blocked = runHook(nativeHookPath(dir), makeStubBin(1));
+    expect(blocked.status).toBe(1);
+    expect(blocked.stderr).not.toContain('--no-verify');
+    expect(blocked.stderr).toContain('fix or remove what it names');
+    expect(blocked.stderr).toContain('"allow" in .dep-guard.json');
+    expect(blocked.stderr).toContain('never lockfile-tamper, non-registry-source or a deny-list finding');
+    expect(blocked.stderr.split('\n').filter((l) => l.trim().length > 0)).toHaveLength(1);
+
+    const notRun = runHook(nativeHookPath(dir), makeStubBin(2));
+    expect(notRun.status).toBe(2);
+    expect(notRun.stderr).not.toContain('--no-verify');
+    expect(notRun.stderr).not.toContain('allow');
+    expect(notRun.stderr).toContain('could not run');
+    expect(notRun.stderr).toContain('fix the error above and commit again');
   });
 
   test('passes exit 1 (blocking findings) through unchanged', () => {

@@ -8,9 +8,9 @@ with an exit code.
 The reason it exists: coding agents write dependency changes straight into
 manifests and lockfiles, and nobody reads install output any more, so the
 last human checkpoint that used to catch a wrong name is gone. Models
-hallucinate package names at a few percent, and the same hallucinated name
-recurs often enough across identical prompts to be worth registering in
-advance. The tools that gate installs run after the point where that lands.
+sometimes hallucinate package names, and the same hallucinated name can
+recur across prompts, which makes it worth an attacker registering in
+advance (the attack is sometimes called slopsquatting). The tools that gate installs run after the point where that lands.
 dep-guard reads the diff and scores it before anything is fetched.
 
 This package is the command line. The engine it wraps is
@@ -26,8 +26,8 @@ dep-guard check some-package-name
 
 There is no setup step and no account. The package name corpus ships inside
 the core package, so a scan resolves it at a default path with no
-configuration; `--corpus-dir` exists only to point at a corpus you built
-yourself.
+configuration; `--corpus-dir <dir>` is an optional override for a corpus
+you built yourself, never required.
 
 The four things it does:
 
@@ -44,16 +44,22 @@ directory. `--staged` and `--base` cannot be combined. As a pre-commit hook,
 
 ## What it catches
 
-Six rules, all offline and deterministic. The engine runs the same six
+Six rules, all offline and deterministic, plus five optional checks that
+need `--online` (see "Online checks"). The engine runs the same six rules
 against a real diff and against the single name you hand `check`.
 
-- Unknown package: a new name that is absent from a corpus of real npm
-  package names. This is the hallucination signal.
+- Unknown package: a new npm name that is absent from a corpus of real npm
+  package names. This is the hallucination signal. No Python corpus ships,
+  so a new Python name is checked for existence only with `--online`,
+  against PyPI itself.
 - Typosquat: edit distance against a popularity list, plus transform rules
   that catch what distance alone misses -- separator swaps, scope
   flattening (`babel-core` standing in for `@babel/core`), repeated and
   omitted characters, keyboard adjacency, and a curated list of known
-  confusion pairs drawn from documented registry incidents.
+  confusion pairs drawn from documented registry incidents. For Python
+  names, offline typosquat compares a new name only with the other Python
+  names the repository itself declares; no list of popular PyPI projects
+  ships.
 - Install script: a dependency that gains the ability to run install
   scripts. Acquisition only, so bumping the version of a package that
   already ran them is not a finding; otherwise every `npm update` would be
@@ -61,6 +67,8 @@ against a real diff and against the single name you hand `check`.
 - Lockfile tamper: resolutions moving to another host, integrity hashes
   removed, forged, or downgraded to a weaker algorithm, and tarballs
   repointed within the same host.
+- Non-registry source: a manifest that points a dependency at a git or url
+  source instead of the registry, with or without a lockfile.
 - Version hygiene: wildcard and `latest` specifiers on new dependencies,
   demoted rather than exempted on `@types/*`, which ship no runtime code.
 - Dependency confusion: a scope pinned to a private registry that resolves
@@ -76,14 +84,23 @@ because the finding is about where the bytes come from.
 
 One limit worth knowing before you wire this into CI. Typosquat matches
 against the curated confusion pairs block at the default threshold, as they
-always have, but everything else the rule reports -- separator swaps, scope
-flattening, transposed characters, keyboard adjacency, plain edit distance
--- is resemblance rather than a known confusion, and measuring it against
-nine well maintained public repositories produced three findings, all false
-positives, and no true positives. Those matches report at `low` for now:
-visible at `--fail-on low`, out of the default gate. Turning `--online` on
-escalates one back to `high` when the candidate's own download numbers
-confirm nobody uses it.
+always have. So does one narrow kind of resemblance, at `medium` (since
+0.22.0): a new name that is one slipped keystroke -- two neighbouring
+characters swapped, or one letter typed twice -- from one of the 500 most
+downloaded names on the shipped list, where that name has at least five
+characters (`loadsh` for `lodash`). A name on the popularity list itself,
+and a name under the same scope as its target, are never raised; a real
+package that is not on the list and is one such slip from a top name is
+blocked until you `allow` it. A letter left out (`lodas`) is not raised: a
+registry sweep found real, downloaded packages one letter short of a top
+name (`inherit` beside `inherits`). Everything else the rule reports --
+separator swaps, scope flattening, keyboard adjacency, plain edit distance,
+a slip against a shorter or less downloaded name -- is resemblance rather than a known
+confusion, and measuring it against nine well maintained public
+repositories produced three findings, all false positives, and no true
+positives. Those matches report at `low`: visible at `--fail-on low`, out of
+the default gate. Turning `--online` on escalates a `low` or `medium` match
+to `high` when the candidate's own download numbers confirm nobody uses it.
 
 Findings carry a severity and a stable fingerprint. A fingerprint is a hash
 over the rule id, the package name, the manifest path, and the finding's
@@ -101,10 +118,16 @@ versions:
 - `1` -- findings at or above the threshold.
 - `2` -- something went wrong: an unreadable corpus, an invalid config, a
   bad flag. A gate that cannot read its own inputs fails closed rather than
-  reporting clean.
+  reporting clean. A `--base` or `--trust-base` run also exits `2`, with a
+  full report, in three cases: it left a candidate name unchecked by an
+  online check, unless `onlineUnchecked` is set to `"note"`; it kept off
+  the registries a name only the pull request says is local, whatever
+  `onlineUnchecked` is set to; or the config has a deny list and the run
+  could not read what a project installs, unless `denyUnreadLockfiles` is
+  set to `"note"`.
 
 Set the threshold with `--fail-on critical|high|medium|low|none`. The
-default is `medium`. Diagnostics never move the exit code.
+default is `medium`. Other diagnostics never move the exit code.
 
 `--format json` prints exactly one result object on stdout and sends every
 diagnostic to stderr, so stdout can be piped straight into a parser with no
@@ -132,8 +155,9 @@ codes will not.
 ```
 
 Both of the keys that can weaken the gate are worth reading twice. `allow`
-silences every rule for a package except lockfile tampering, which is a fact
-about where bytes come from rather than about the package. `ignorePaths`
+silences every rule for a package except the deny list and the two about
+where bytes come from rather than about the package, `lockfile-tamper` and
+`non-registry-source`. `ignorePaths`
 drops findings before the gate ever weighs them, so a pattern broad enough
 to match everything would switch the tool off; patterns made only of
 wildcards are rejected for that reason. An unknown config key is an error,
@@ -156,36 +180,60 @@ its corpus is old; reading `corpusBuiltAt` is on you until it does.
 
 ## Online checks
 
-Two checks are off by default and stay that way: this tool reads manifests
+Five checks are off by default and stay that way: this tool reads manifests
 and lockfiles offline by design, and network latency does not belong in a
 pre-commit hook. Turn them on with `--online`, or with `"online": true` in
-the config file if every invocation should pay the cost. Both are backed by
-npm's public downloads and registry metadata APIs, and both degrade to the
-offline result with a diagnostic when the network fails rather than
-blocking.
+the config file if every invocation should pay the cost. Four are backed by
+npm's public downloads and registry metadata APIs and one by the PyPI JSON
+API. They share one per-run time budget (`--online-budget-ms`), and they
+degrade to the offline result with a diagnostic when the network fails
+rather than blocking.
 
-The first escalates a typosquat match from `low` to `high` once the
-candidate's own weekly downloads confirm it is a package nobody uses, not
-merely a smaller one with a similar name. The second reports a package
-published in the last thirty days with almost no downloads, which is the
-case a corpus snapshot structurally cannot catch: a name an attacker
-registers today is absorbed by a later corpus refresh and reads as known
-forever after. It has no resemblance filter to narrow its candidates, so it
-is deliberately conservative and reports below `high` -- a legitimately new
-package looks the same by age and downloads alone.
+- Unknown package resolution (npm): asks the registry whether a name the
+  offline corpus does not know exists. A name that exists is downgraded to
+  `low`; a 404 escalates the finding to `critical`.
+- PyPI existence (Python): looks up each new Python name on PyPI. A 404 is a
+  `critical` unknown-package finding. A name that cannot be checked is
+  reported as unchecked, never as a finding.
+- Typosquat popularity asymmetry (npm): escalates a typosquat match from
+  `low` or `medium` to `high` once the candidate's own weekly downloads confirm it is a
+  package nobody uses, not merely a smaller one with a similar name.
+- Registered squat (npm): reports, at `medium`, a package published in the
+  last thirty days with almost no downloads. This is the case a corpus
+  snapshot structurally cannot catch: a name an attacker registers today is
+  absorbed by a later corpus refresh and reads as known forever after. It
+  has no resemblance filter, so it is deliberately conservative -- a
+  legitimately new package looks the same by age and downloads alone.
+- Minimum publish age (npm): reports, at `high`, a resolved lockfile
+  version published more recently than `minAgeDays` (default 7).
+
+Names covered by `internalScopes`, `internalPrefixes`, or a private registry
+in your `.npmrc` are never sent. The full rules are in
+[docs/online-checks.md](https://github.com/vaultcompasshq/dep-guard/blob/main/docs/online-checks.md).
 
 ## What it does not do
 
 dep-guard is narrow on purpose. It reads manifests and lockfiles at the
-moment they change. It does not analyse package contents, mine git history,
-sandbox an install, or check anything against a vulnerability database, so
-it is not a replacement for `npm audit`, Snyk, or Socket -- it sits beside
-them and answers a question they answer late or not at all. Run it alongside
-them.
+moment they change, including `package.json`, npm and pnpm lockfiles,
+`requirements.txt` and `pyproject.toml` in subdirectories, and the poetry,
+uv, pdm and pipenv lockfiles (read for names only). Python names
+are read and, with `--online`, checked for existence on PyPI; offline they
+get only the typosquat comparison against the repository's own Python
+names, and no corpus of PyPI names exists. It skips a stray manifest under installed,
+build and vendored directories, unless a lockfile sits beside it or that
+install root's workspace patterns name it (never under node_modules), and
+paths git ignores. It does
+not analyse package contents, mine git history, sandbox an install, or
+check anything against a vulnerability database, so it is not a replacement
+for `npm audit`, Snyk, or Socket -- it sits beside them and answers a
+question they answer late or not at all. Run it alongside them.
 
 Lockfile coverage is honest per format rather than uniform, and a scan says
 in a diagnostic where a format cannot answer: `package-lock.json` v2 and v3
-are fully covered; `pnpm-lock.yaml` v9+ is covered except install scripts,
+are read entry by entry, with one limit on install scripts: the lockfile's
+`hasInstallScript` flag is all dep-guard reads, so a package npm builds
+because its tarball contains a `binding.gyp` is not reported when the flag
+is left off; `pnpm-lock.yaml` v9+ is covered except install scripts,
 which the format stopped recording, so additions to `onlyBuiltDependencies`
 are read instead; `yarn.lock` and `bun.lock` get manifest-level checks only;
 `bun.lockb` is skipped as an undocumented binary format.
@@ -197,7 +245,7 @@ need a real lockfile or a real specifier.
 
 ## Stability
 
-0.1.0 is the first published version. Exit codes, the fail-closed posture,
+dep-guard is pre-1.0. Exit codes, the fail-closed posture,
 and the fingerprint's shape hold across 0.x; the JSON shape, rule ids,
 signal strings, diagnostic codes, config keys, CLI flags, and the corpus
 format may each change in a 0.x minor, and any break is named in the release

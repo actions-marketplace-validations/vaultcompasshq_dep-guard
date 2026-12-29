@@ -1,34 +1,29 @@
 # dep-guard
 
-Blocks risky dependencies at the moment they are added -- before install,
+Blocks risky dependencies at the moment they are added: before install,
 before commit, before CI.
-
-<!-- guardrails-family: shared block, keep it identical in dep-guard, vault-guard, intent-guard and conductor -->
-The Vault & Compass guardrails are three gates over an AI-assisted coding
-session: [dep-guard](https://www.npmjs.com/package/@vaultcompass/dep-guard)
-checks what comes in (hallucinated package names, typosquats, tampered
-lockfile entries),
-[vault-guard](https://www.npmjs.com/package/@vaultcompass/vault-guard) checks
-what goes out (credentials about to be committed), and
-[intent-guard](https://www.npmjs.com/package/@vaultcompass/intent-guard)
-checks the change against what was approved (drift from a frozen intent
-contract, and change budgets). Each one installs, configures and runs on its
-own;
-[conductor](https://www.npmjs.com/package/@vaultcompass/conductor) is the
-optional umbrella that runs them from one policy file, one hook and one
-report.
-<!-- /guardrails-family -->
 
 ```bash
 npm install -g @vaultcompass/dep-guard
 ```
 
-**Status: published.** [`@vaultcompass/dep-guard`](https://www.npmjs.com/package/@vaultcompass/dep-guard)
-is on npm, covered by 1234 tests, and works out of the box: the package
-name corpus ships inside
+```bash
+dep-guard check <name>        # is this one name safe to add
+dep-guard scan --staged       # what this commit adds
+dep-guard scan --base main    # what this branch adds
+dep-guard init                # run the staged scan on every commit
+```
+
+[`@vaultcompass/dep-guard`](https://www.npmjs.com/package/@vaultcompass/dep-guard)
+is on npm and works out of the box: the package name corpus ships inside
 [`@vaultcompass/dep-guard-core`](https://www.npmjs.com/package/@vaultcompass/dep-guard-core),
 so a scan needs no `--corpus-dir` and no setup. Building your own corpus
 stays possible; see [Building a corpus](#building-a-corpus).
+
+**Stability.** dep-guard is 0.x. The exit codes and the fail-closed posture
+hold across 0.x; flags, config keys, rule ids and the JSON shape may change
+in a minor release, and the release notes name each break. See the
+[stability policy](docs/release/stability-policy.md).
 
 ## Why
 
@@ -36,140 +31,223 @@ Coding agents write dependency changes straight into `package.json` and
 lockfiles. Nobody runs `npm install` and reads the output any more, which
 removes the last human checkpoint that used to catch a bad name.
 
-Attackers noticed. Models hallucinate package names at a few percent, and
-roughly two in five hallucinated names repeat across identical prompts, so
-they are predictable enough to register in advance. In January 2026 a
-registered hallucinated name reached 237 repositories through
-agent-generated files, with automated fetches starting within days.
+Attackers noticed. A model asked for a library will sometimes name one that
+does not exist, and the same invented name can come back across prompts, so
+an attacker can register it in advance and wait for it to be installed. The
+attack is often called slopsquatting.
 
 The tools that gate installs sit after the point where this lands. dep-guard
-reads the dependency diff -- or answers a proposed addition over MCP -- and
-scores it before anything is fetched.
+reads the dependency diff, or answers a single proposed addition with
+`dep-guard check <name>`, and scores it before anything is fetched.
+dep-guard ships no MCP server; an agent integration calls the CLI or the
+core library's `checkSingle`.
+
+Two open pull requests show it on a real repository: a dependency whose
+name does not exist on npm
+([conductor-proof#6](https://github.com/vaultcompasshq/conductor-proof/pull/6)),
+and a pull request that turns off its own checks first
+([#7](https://github.com/vaultcompasshq/conductor-proof/pull/7)).
+
+Before a release, the maintainers scan a pinned public bench corpus
+(`pnpm bench`): 19 public repositories, each pinned to an exact commit
+([bench/repos.public.json](bench/repos.public.json)), with the result
+recorded in [bench/baseline.public.json](bench/baseline.public.json). Three
+of the 19 baseline entries stop with exit 2 on purpose: each of those
+repositories carries a fixture or template file the parsers cannot read (two
+unparseable lockfiles, one unparseable `pyproject.toml`), and a gate that
+cannot read its inputs is meant to fail closed rather than report clean. The
+baseline records those stops instead of dropping the rows. The bench is a
+regression check, not an accuracy score.
 
 ## What it checks
 
-Six rules, all offline and deterministic (plus three optional online checks
--- see below):
+Six rules, all offline and deterministic (plus five optional online checks,
+see below):
 
-- **Unknown package** -- a new name absent from a corpus of real npm package
-  names. The hallucination signal.
-- **Typosquat** -- edit distance against a popularity list, plus transform
-  rules that catch what distance misses: separator swaps, scope flattening
-  (`babel-core` against `@babel/core`), repeated and omitted characters,
-  keyboard adjacency, and a curated list of known confusion pairs.
-- **Install script** -- a dependency that gains the ability to run install
+- **Unknown package**: for npm, a new name absent from a corpus of real
+  npm package names. The hallucination signal. For Python, no PyPI corpus
+  ships, so a Python name is checked for existence only with `--online`,
+  against PyPI itself (see "Online checks").
+- **Typosquat**: for npm, edit distance against a popularity list, plus
+  transform rules that catch what distance misses: separator swaps, scope
+  flattening (`babel-core` against `@babel/core`), repeated and omitted
+  characters, keyboard adjacency, and a curated list of known confusion
+  pairs. For Python, typosquat compares a new name with the other Python
+  names the same repository declares (and, on a comparison run, the names
+  the base declared). No list of popular PyPI projects ships, so a typo of a
+  project the repository does not already use is caught only by the online
+  existence check, and only when the typo is not a registered project.
+  A resemblance needs a target of at least three characters (`cn` is not
+  reported against `co`); the curated confusion pairs are exempt.
+  One resemblance blocks at the default threshold: a new name that is one
+  slipped keystroke (two neighbouring characters swapped, or one letter
+  typed twice) from one of the 500 most downloaded npm names, such as
+  `loadsh` for `lodash` (see "What a typosquat match is worth" below).
+- **Install script**: a dependency that gains the ability to run install
   scripts. Acquisition only: a version bump of a package that already ran
-  them is not a finding, or every `npm update` would be noise.
-- **Lockfile tamper** -- resolutions moving to another host, integrity
+  them is not a finding, or every `npm update` would be noise. A change that
+  adds the npm lockfile, or replaces it with one sharing no entry, makes
+  every scripted package in it read as acquired; those are reported as one
+  high finding that names the count and the packages, with `allow` as the
+  remedy for the ones you have reviewed. The severity and the exit are the
+  same as for one package, and `ignorePaths` and the baseline apply to the
+  per-package findings first. What this rule can see is the lockfile: for npm
+  the per-entry `hasInstallScript` flag is its only account of install
+  scripts, since dep-guard does not download or unpack tarballs. npm builds a
+  package whose tarball contains a `binding.gyp` (it runs `node-gyp rebuild`)
+  whether or not that flag is set, so a lockfile that leaves the flag off
+  such a package is not caught by this rule. `npm ci --ignore-scripts` blocks
+  both the flagged scripts and that build.
+- **Lockfile tamper**: resolutions moving to another host, integrity
   hashes removed, forged, or downgraded to a weaker algorithm, and tarballs
-  repointed within the same host. It also reads the declared specifier, so a
-  dependency pointed at a git or url source instead of the registry is
-  reported even in a repository whose lockfile format this tool cannot
-  parse. Any revision that MOVES a dependency to a git or url source blocks
-  at `critical`, pinned to a commit or not: an attacker's fork pinned to a
-  commit is still an attacker's fork. The one softened case is a scan with
-  no earlier revision to compare against, where every dependency reads as
+  repointed within the same host. In an npm or pnpm repository a lockfile
+  entry that is newly added from a git or non-registry source is reported
+  here too, even when no manifest declares it.
+- **Non-registry source** (`non-registry-source`): a dependency whose
+  manifest points it at a git or url source instead of the registry. It
+  reads the declared specifier, so it is reported with no lockfile at all,
+  or with one in a format this tool cannot parse. Every spelling npm reads as git counts: `github:`, `gitlab:`,
+  `bitbucket:`, `gist:`, `sourcehut:`, a bare `owner/repo` (with or without
+  `#ref`), `git+...`, `git://`, `ssh://`, and scp-style `git@github.com:o/r`
+  for the hosts npm knows. That covers only what a manifest declares: in a
+  yarn or bun repository a transitive dependency that arrives from a git or
+  url source is invisible, because no lockfile entry is read for it. Any
+  revision that MOVES a dependency to a git or url source blocks at
+  `critical`, pinned to a commit or not: an attacker's fork pinned to a
+  commit is still an attacker's fork. The softened case is a scan with no
+  earlier revision to compare against, where every dependency reads as
   newly added whether or not it is. There, a git source already pinned to a
   full commit SHA reports at `low`, because it cannot change under you and
   blocking it would refuse the first commit of every repository that has
-  one. A mutable ref still blocks even in that mode, since what it installs
-  can change without your manifest changing.
-- **Version hygiene** -- wildcard and `latest` specifiers on new
+  one. A mutable ref or a url source reports at `high` there: it still
+  blocks at the default `failOn` of `medium`, since what it installs can
+  change without your manifest changing, but not at `failOn: critical`.
+  That `high` is only for a scan with no comparison base and no trust
+  base: a run that names `--trust-base`, with or without `--base`, keeps
+  such a source at `critical`.
+- **Version hygiene**: wildcard and `latest` specifiers on new
   dependencies. Demoted rather than exempted on `@types/*` packages: a
   DefinitelyTyped package ships no runtime code, so an unpinned range on one
   cannot hand an attacker code that executes, but it stays visible and
   `install-script` still covers the residual risk of its own install
   scripts.
-- **Dependency confusion** -- a scope pinned to a private registry that
+- **Dependency confusion**: a scope pinned to a private registry that
   resolves from the public one, and internal names arriving from outside.
+
+Plus one rule you configure: a **deny list** (`deny` in `.dep-guard.json`)
+of packages this repository refuses, by exact name, by `@scope/*`, or by
+exact version, each with a reason. Unlike the six rules above it judges the
+whole tree on every run, not only what a change adds: every manifest line
+and every npm and pnpm lockfile entry, against every name and version the
+lockfile records for what installs (key, name field, tarball name, and for
+pnpm the key's version). A match is a critical `denied-package` finding. On
+a pull request the list comes from the base branch, `allow` and the
+baseline never clear it, and `ignorePaths` clears it only where nothing
+installs. A pull-request run that cannot read what a project installs exits
+2 on every pull request, a docs-only one included: a project on `yarn.lock`,
+`bun.lock` or `bun.lockb` (a smoke-test directory counts), on an npm
+lockfileVersion 1 file, with declared dependencies and no lockfile at all (a
+library, say), or, with a `pypi:` entry, a Python project with only a
+`requirements.txt`, even a pinned and hashed one. The ways out go on the
+base branch: accept one unread lockfile's exact bytes with
+`denyUnreadAcknowledged` (it holds only while every package.json that
+installs from that lockfile is unchanged), or every gap with `"denyUnreadLockfiles": "note"`
+(see [which repositories exit
+2](docs/deny-list.md#which-repositories-exit-2-on-every-pull-request)). A deny
+gate is a root scan. It matches names the files write, so read [what the
+deny list cannot see](docs/deny-list.md#what-the-deny-list-cannot-see)
+before relying on it.
 
 Findings carry a severity and a stable fingerprint. A fingerprint survives
 version bumps and corpus refreshes, so a baseline you accept today keeps
 working tomorrow.
 
-**A known limitation in this release:** typosquat's curated confusion pairs
+**What a typosquat match is worth.** Typosquat's curated confusion pairs
 (the 48 documented registry incidents, plus anything you add via
-`extraAliases`) block at the default threshold, as they always have.
-Everything else the check reports -- separator swaps, scope flattening,
-repeated or transposed characters, keyboard adjacency, and edit distance --
-is resemblance rather than a known confusion, and measuring it against nine
-well maintained public repositories found three findings, all of them false
-positives, and zero true positives. So for now those matches report at
-`low`: visible if you scan at `--fail-on low`, but out of the default gate.
-Lowering your own threshold to `low` or below re-enables them as blocking.
-This is exactly what `--online` now addresses: turned on, a non-alias-list
-match escalates from `low` to `high` once the candidate's own weekly
-downloads confirm it is genuinely unpopular, not merely smaller than an
-extremely popular target -- see below.
+`extraAliases`) are `critical` and block at the default threshold, as they
+always have.
+
+One slipped keystroke from a top name is `medium`, and blocks at the default
+threshold (since 0.22.0). That is a new name which is exactly one of these
+away from one of the 500 most downloaded names on the shipped popularity
+list:
+
+- two neighbouring characters swapped: `loadsh` for `lodash`
+- one letter typed twice: `lodassh` for `lodash`
+
+It is deliberately narrow. A letter left out (`lodas`) is not raised and
+stays `low`, because a name one letter short of a popular one is very often
+a real package: see the measurement below. The target has at least five
+characters, so `viet` beside `vite` stays `low`: short names are packed with
+real packages one edit apart. A doubled character has to be a letter, so
+`json55` beside `json5` stays `low`. A swap counts whatever the two
+characters are: a letter traded with the hyphen, digit or scope slash next to
+it (`reac-tdom` for `react-dom`) is the same slip and is raised. A name under
+the same scope as its target is never raised, since only the scope's owner
+can publish there. A name that is itself on the popularity list is never
+reported at all. A substituted letter and an added different letter (`preact`
+beside `react`) stay `low`. Names further down the list than rank 500 stay
+`low` too: the list is ordered by measured weekly downloads, so at the time
+of writing `lodash`, `react`, `express` and `axios` are inside it and
+`webpack`, `moment` and `mongoose` are not.
+
+What was measured before it was allowed to block, and what that found:
+
+- Every package name in the lockfiles and manifests of the sixteen pinned
+  bench repositories that carry npm names (`bench/repos.public.json`), 7137
+  distinct names, 1219 of them not on the popularity list: none raised.
+- A registry sweep of every slip that can be generated from the top 500
+  names, 11,227 unscoped candidates not on the list, over all three shapes a hand makes (swap, doubled
+  letter, missing letter): 266 are registered packages that are not on the
+  popularity list, and 27 of those have two thousand or more downloads a
+  week. Nearly all of them are a missing letter: `inherit` beside `inherits`
+  (about 67,000 downloads a week), `schedule` beside `scheduler`, `accept`
+  beside `accepts`, `mkdir` beside `mkdirp`. That is why a missing letter is
+  not raised.
+
+A swap or a doubled letter of a top name can still be a real package that
+is simply not on the popularity list, and such a package is blocked until
+you add it to `allow`, which silences it like any other typosquat finding.
+The exemption for listed names is doing real work here: `ttypescript`, a
+real package one doubled letter from `typescript`, is silent only because it
+is on the list, so a refresh of the list can change a verdict.
+
+Everything else the check reports (separator swaps, scope flattening,
+keyboard adjacency, edit distance including an omitted letter, and any
+repeated or transposed character outside the rule above) is resemblance rather than a known
+confusion, and measuring it against nine well maintained public
+repositories found three findings, all of them false positives, and zero
+true positives. So those matches report at `low`: visible if you scan at
+`--fail-on low`, but out of the default gate. Lowering your own threshold to
+`low` or below re-enables them as blocking. `--online` addresses the rest:
+turned on, a non-alias-list match escalates from `low` or `medium` to `high`
+once the candidate's own weekly downloads confirm it is genuinely unpopular,
+not merely smaller than an extremely popular target; see
+[Online checks](docs/online-checks.md).
+
+A `low` match says so in its message: "This is a resemblance only. dep-guard
+has no usage data for this name offline." The text report prints a match
+repeated in several manifests once, with the number of findings and up to
+five of the paths, or up to 50 when the findings block. JSON and SARIF list
+every finding, and the counts, the exit code and the baseline work per
+finding. See [Ecosystem coverage](docs/ecosystem-coverage.md) for a sample.
 
 ## Online checks (`--online`)
 
-Off by default, permanently -- this tool reads manifests and lockfiles
-offline by design, and network calls do not belong in a hook or an MCP
-propose-time check that has to answer fast. Turn `--online` on for CI or a
-scheduled audit, where the latency cost is irrelevant. The flag turns them
-on for one run; `"online": true` in `.dep-guard.json` turns them on for
-every invocation, pre-commit hooks included, which is why a
-latency-sensitive setup is usually better off passing `--online` in CI
-alone.
+Online checks: see [docs/online-checks.md](docs/online-checks.md). Five
+optional checks, off by default.
 
-Three checks, all backed by npm's public downloads and registry metadata
-APIs, all degrading to the offline result with a diagnostic on any network
-failure rather than blocking:
-
-- **Unknown package resolution.** The offline unknown-package rule answers
-  from a corpus built on one dated registry walk, so every package
-  published after that walk reads as unknown to that release, forever.
-  `--online` asks the registry directly. If the name really exists, the
-  unknown-package finding is **downgraded to `low`** rather than removed:
-  `low` is below the default gate, so it stops blocking, but it stays in
-  the report so you can still see that dep-guard looked at the name and
-  what it concluded. That matters for one case in particular: a name
-  registered after the corpus walk but more than thirty days ago falls
-  outside registered-squat's age window, so this `low` finding is the only
-  thing dep-guard says about it. The downgrade asserts only that the name
-  exists; typosquat and registered-squat still judge whether it is
-  *suspicious*, which is the question that actually matters. If the
-  registry answers 404, the finding escalates from `high` to `critical`,
-  because the innocent explanation the offline message offers ("published
-  after that date") has just been ruled out. A 200 is not automatically
-  taken as existence: a name whose versions have all been unpublished, or
-  one npm has seized and replaced with a `0.0.1-security` placeholder,
-  keeps its `high` finding, since npm taking a name over is not evidence
-  the name is safe. Anything else -- a timeout, a server error, a spent
-  budget -- leaves the finding exactly as the offline scan made it, still
-  blocking, with the reason recorded in its `details`. A network failure
-  never means fewer or quieter findings. Names in your configured
-  `internalScopes` or `internalPrefixes` are never sent to the registry at
-  all.
-- **Typosquat popularity asymmetry.** Escalates a non-alias-list typosquat
-  match from `low` to `high` when the candidate's own weekly downloads sit
-  below a measured floor of two thousand downloads in the last week --
-  confirming the match is not just a name that resembles something popular,
-  but a package genuinely nobody uses.
-- **Registered squat.** A new, `medium`-severity finding for a dependency
-  published within the last thirty days with fewer than fifty downloads in
-  the last week. This exists because the offline existence check reads a
-  corpus snapshot: a name registered by an attacker, then absorbed by a
-  later corpus refresh, reads as "known" forever afterward. This check has
-  no resemblance filter to narrow its candidates the way typosquat's does,
-  so it is deliberately conservative (both signals required, not either
-  alone) and reports below `high` -- it carries the same false-positive
-  risk the offline existence check has: a legitimately brand-new package
-  looks identical to a squat by age and downloads alone.
-
-All three share one wall-clock budget of twenty seconds per run, not per
-request. Once it is spent the remaining lookups are skipped, the affected
-findings keep exactly the result the offline checks gave them, and an
-`online-deadline-exceeded` diagnostic says how many were skipped. Without
-it, a repository adding twenty new names could stall a commit for
-half a minute while every individual request stayed comfortably inside
-its own timeout.
-
-`--no-online` forces the online checks off for one run, overriding
-`"online": true` in `.dep-guard.json`. That is the flag to reach for in a
-pre-commit hook or an air-gapped build in a repository whose committed
-config turns them on.
+A name the repository defines itself is not sent to a public registry.
+The files read for those names are exactly four, anywhere in the
+repository's working tree that git does not ignore, tracked or not yet
+added (`node_modules` excepted): `package.json` (`name`), `pyproject.toml` (the project
+name), `setup.cfg` (the `[metadata]` `name`) and `setup.py` (a string
+literal passed as `name=` to `setup()`). Nothing is run to read them, so a
+name only running code can produce, such as `setup(name=NAME)` or a
+setup.cfg `attr:` directive, is not guessed: it is not withheld, a
+`local-name-file-unread` diagnostic names the file, and a `pypi:` entry in
+`internalPrefixes` is how to keep that name off the wire. 0.21.0 and 0.22.0
+read only the first two files.
 
 ## Installing the pre-commit hook (`dep-guard init`)
 
@@ -183,7 +261,7 @@ dep-guard init --dry-run              # print what would be written
 
 The hook runs `dep-guard scan --staged` on every commit. It is safe to
 re-run: a second `init` reports the hook is already installed and changes
-nothing. It never overwrites a hook it did not write -- if one is already
+nothing. It never overwrites a hook it did not write; if one is already
 there, init stops and tells you what to merge in by hand.
 
 A bare `dep-guard init` detects a husky-managed repository on its own: if
@@ -206,7 +284,7 @@ hook's exit code themselves. A non-zero dep-guard still blocks the commit,
 but the difference between its 1 and its 2 does not survive into the exit
 code the manager reports.
 
-**To uninstall,** delete the file init wrote -- the path is printed when
+**To uninstall,** delete the file init wrote; the path is printed when
 it installs, and `--dry-run` will tell you again. For `lefthook` and
 `pre-commit`, delete the file or just remove the `dep-guard` stanza if you
 have added your own hooks to it. There is no `init --revert`; one file is
@@ -256,13 +334,13 @@ permissions:
   security-events: write
 
 steps:
-  - uses: actions/checkout@v5
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     with:
       # Required on pull_request runs: pull-request mode reads the config
       # and the baseline from the base branch, which a shallow checkout
       # does not have.
       fetch-depth: 0
-  - uses: vaultcompasshq/dep-guard@v0.7.1
+  - uses: vaultcompasshq/dep-guard@cd6ae6d2c5e99537475acfdefeb3d660ec642a53 # v0.23.1
     with:
       path: .
       online: 'true'
@@ -285,7 +363,8 @@ against, which is the other reason to leave the input out.
 Inputs: `path` (default `.`), `online` (`true`/`false`, default `false`),
 `fail-on` (`critical|high|medium|low|none`, unset means dep-guard's own
 default), plus `version` (an EXACT version, default the one the action
-shipped with), `trust-base` (see below), `sarif-output` (default
+shipped with), `trust-base` and `base` (see
+[Pull-request mode](docs/pull-request-mode.md)), `sarif-output` (default
 `dep-guard-results.sarif`), and `upload-sarif` (set `false` to write the
 file without uploading it, for a repository that does not have code
 scanning enabled).
@@ -293,6 +372,13 @@ scanning enabled).
 The SARIF is uploaded *before* the run is failed, so a scan that found
 something still gets its findings into code scanning. `security-events:
 write` is required for the upload; `actions/checkout` must run first.
+
+Publish age (like the other four `--online` checks) needs `online: 'true'`
+set on the Action itself, not merely in `.dep-guard.json`: the Action's own
+`online` input defaults to `false` and, in that case, always appends
+`--no-online` to the scan command, which overrides a committed
+`"online": true` rather than merely leaving it alone (see
+[Online checks](docs/online-checks.md)).
 
 ### Where the scanner comes from
 
@@ -313,7 +399,8 @@ refused with a message saying so.
 
 **On a pull request, `version` may not pin BACKWARD.** The shape check above
 proves the value names a version and says nothing about which one, so every
-published version clears it, and ten are published (0.1.0 through 0.7.0).
+published version clears it, and thirty-four are published below the tag scanner
+(0.1.0 through 0.23.0).
 What stops a backward pin today is not that check but a flag: `--trust-base`
 arrived in the 0.6.0 scanner, the run step appends it on every pull-request run
 with no opt-out, and a scanner at or below 0.5.0 answers `error: unknown option
@@ -330,8 +417,11 @@ while a version pin reads as version management.
 **So on a pull-request event the Action refuses a `version` below the scanner
 the tag ships, and accepts anything at or above it.** Pinning forward is still
 allowed there, on an assumption the rule does not enforce: that a newer scanner
-is at least as strict. Nothing bounds a forward pin. The comparison is against
-a constant in `action.yml`, which comes from the ref your workflow's `uses:`
+is at least as strict. That assumption has already failed once: 0.11.0 could
+skip a workspace member or a lockfile under a directory named `build`,
+`dist`, `vendor`, `vendored`, `venv` or `.venv`, and is deprecated on npm.
+Use 0.23.1 or newer; do not pin 0.11.0. Nothing bounds a forward
+pin. The comparison is against a constant in `action.yml`, which comes from the ref your workflow's `uses:`
 names rather than from the pull request's tree. That holds when your workflow
 names this action by owner and ref; if it names a LOCAL PATH instead, the
 `./some/dir` form, `action.yml` is read out of the pull request's own tree, so
@@ -346,14 +436,14 @@ branch's own workflow file, written by the same author, so it is as
 author-controlled as a pull request and is not covered.
 
 The refusal names both numbers and the fix, which is to **remove the `version`
-input**. What it costs: ten scanners are published, so a workflow pinning any
-of `0.1.0` through `0.6.0` passes the shape check on a pull request today and
+input**. What it costs: thirty-four scanners are published below the tag scanner,
+so a workflow pinning any of `0.1.0` through `0.23.0` passes the shape check on a pull request today and
 is refused by this rule. A pin below `0.6.0` is already broken on that event,
 since those scanners do not know `--trust-base`; the change there is that the
-job fails at the validate step with a message saying why. A pin of exactly
-`0.6.0` newly fails here too, on version alone: it knows `--trust-base` and
-would otherwise run cleanly. **Remove the `version` input, or raise it to
-`0.7.0` or newer.**
+job fails at the validate step with a message saying why. A pin of `0.6.0`,
+`0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.10.1`, `0.11.0`, `0.11.1`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.16.1`, `0.17.0`, `0.18.0`, `0.18.1`, `0.18.2`, `0.19.0`, `0.20.0`, `0.20.1`, `0.21.0`, `0.22.0`, `0.22.1`, `0.22.2`, or `0.23.0` fails on version alone: it
+knows `--trust-base` and would otherwise run cleanly. **Remove the `version` input,
+or raise it to `0.23.1` or newer.**
 
 **What it does not cover, and what it costs on forks.** A fork's
 `pull_request` run uses the base repository's workflow file, so a fork author
@@ -384,129 +474,11 @@ not exist and the job would fail as could-not-run.
 
 ## Pull-request mode (`--trust-base`)
 
-**On a pull-request run dep-guard takes every control input from the base
-ref, and the head tree is the thing being judged.**
-
-Without that rule a pull request can turn the gate off in the same commit
-that carries what the gate exists to catch. `.dep-guard.json`,
-`.dep-guard.local.json`, `.dep-guard.baseline.json` and `.npmrc` all live
-in the tree under judgment, so one commit could add a hallucinated
-dependency and, in the same diff, add its name to `allow`, add its manifest
-to `ignorePaths`, raise `failOn` above the finding's severity, or write the
-finding's own fingerprint into the baseline. Every one of those exits 0
-today.
-
-`.npmrc` belongs on that list for a reason worth spelling out, because it
-is the one people miss: its scope-to-registry pins are the entire
-precondition of the dependency-confusion pin-mismatch rule, which fires
-only for a scope that *has* a pin. So a pull request that adds
-`@scope/package` resolving from the public registry **and deletes
-`.npmrc`** removes the rule rather than passing it.
-
-```
-dep-guard scan --base origin/main --trust-base origin/main
-```
-
-The config, the baseline and the `.npmrc` pins are read from `<ref>` with
-`git ls-tree` and `git show`. Nothing is checked out, nothing is written
-into the repository. A head-side change to any of them never takes effect
-for the run and is reported instead:
-
-```
-Pull-request mode: control inputs from origin/main
-  config changed in this pull request (proposed: allow some-package)
-  baseline changed in this pull request (1 baseline entries added)
-  npmrc changed in this pull request (proposed: unpin @scope)
-```
-
-Only the scope pins are compared in `.npmrc`, not the file text, so a
-rotated auth token or a changed default registry is not reported as an
-attempt to loosen the gate.
-
-A control input the head carries and the base does not reads `config added
-in this pull request`, and the run uses the defaults rather than the head's
-proposal. The allow counter keeps reporting what the *base* allow list
-cleared, so the two lines answer two different questions: what the approved
-config did, and what this change wanted instead.
-
-`--trust-base` is not `--base`, and neither implies the other. `--base`
-decides what the change is compared against; `--trust-base` decides by
-whose rules it is judged. They usually name the same ref in CI, because the
-base branch is both the state you diverged from and the state whose rules
-were approved, but either can be passed without the other.
-
-The gate fails closed, exit 2, with nothing scanned, when the ref does not
-resolve, when it resolves to HEAD's own commit, and when it is a different
-commit carrying HEAD's tree. That last one is not a hypothetical: what
-GitHub publishes as `refs/pull/N/merge` is a merge commit whose tree, when
-the base has not moved since the fork, *is* the head branch's tree, so
-`--trust-base` pointed at the merge or head SHA would read every control
-input straight back out of the tree under judgment. Pass the base *branch*.
-
-`--format json` gains a `trustBase` block (`ref`, `proposals`,
-`configChanged`, `baselineChanged`, `npmrcChanged`, `configShapeChange`,
-`baselineShapeChange`, `npmrcShapeChange`), and SARIF carries each proposal as a
-`toolExecutionNotification` rather than as a result, because a proposal is
-a fact about the run and not a finding about the code.
-
-Outside pull-request mode nothing changes. A pre-commit hook and a direct
-CLI run on your own checkout are already inside the trust boundary, so they
-never pass the flag and their output is byte for byte what it was.
-
-### In the Action
-
-The composite action passes the flag for you on a `pull_request` event, and
-on no other event, using `origin/$GITHUB_BASE_REF`. The only thing your
-workflow has to do is give `actions/checkout` `fetch-depth: 0`, because the
-base branch has to be present to be read. Set `trust-base` to a ref to
-point pull-request mode at a different base.
-
-There is deliberately **no value that turns pull-request mode off**, and
-`trust-base: off` is refused with an error rather than quietly ignored. An
-opt-out input would be settable by the pull request itself, for exactly the
-reason in the next section: on a same-repository `pull_request` event the
-workflow file runs from the pull request's own head. A knob the untrusted
-side can turn is not a boundary, so base-ref judging is the floor rather
-than a setting. If you need the old behaviour while you arrange
-`fetch-depth: 0`, stay pinned to `@v0.5.0` until you have arranged it.
-
-### Protecting the workflow file itself
-
-One thing pull-request mode cannot do for you. On a **same-repository**
-`pull_request` event the workflow file runs from the pull request's own
-head, so a pull request can edit the workflow that runs the gate: delete
-the step, pin the action back to a version that had no pull-request mode,
-or drop `fetch-depth: 0`. Reading the control inputs from the base ref does
-not help against any of those, because by then the gate was either never
-invoked or never reached its own inputs.
-
-This is also the reason `trust-base` has no opt-out value. A workflow-level
-switch is reachable by a pull request on this event, so shipping one would
-have handed the attack a supported spelling instead of making it edit the
-workflow in ways a reviewer and a required check will notice.
-
-Close that in branch protection, not in this repository's files: make the
-dep-guard job a **required status check** on the protected branch, so a
-pull request that deletes it cannot merge, or call it through a **reusable
-workflow pinned to a ref on a protected branch**, so the pull request's own
-copy is not what runs. Pull requests from forks do not have this problem in
-the same way, since their workflow changes need approval to run at all.
-
-### Requiring a human approval
-
-Some teams want more than "the base ref decided": they want a person to
-have approved a config or baseline change before it takes effect. That is
-an add-on, and it belongs in **GitHub branch protection plus a CODEOWNERS
-entry** for `.dep-guard.json`, `.dep-guard.local.json` and
-`.dep-guard.baseline.json`, so a change to any of them needs a review from
-the named owners before it can land on the base branch.
-
-It is deliberately not a setting in `.dep-guard.json`. A mode selector that
-lives in the file a pull request controls is a knob a pull request flips to
-whichever mode is weaker; base-ref loading is the floor precisely because
-it is the one thing a pull request cannot write. An add-on that can only
-make the gate stricter is safe to offer, and this one lives where the pull
-request cannot reach it.
+Pull-request mode: see [docs/pull-request-mode.md](docs/pull-request-mode.md).
+On a pull-request run dep-guard takes every control input from the base ref,
+and the head tree is the thing being judged. The guide also covers the
+Action's handling of it, protecting the workflow file, and requiring a human
+approval.
 
 ## SARIF output (`--format sarif`)
 
@@ -529,6 +501,7 @@ The mapping, which is stable and shared across this family's gates:
 | `properties.severity` | dep-guard's own severity word, unflattened |
 | `properties.blocking` | whether this finding blocks at the run's threshold |
 | `properties.details` | the finding's `details` bag, verbatim |
+| `properties.ignoreOverride` | on a finding an `ignorePaths` entry matched and did not drop (see [Configuration](docs/configuration.md)), the entries and how the change installs the path |
 | `partialFingerprints["dep-guard/v1"]` | the finding's existing fingerprint, unchanged |
 | `locations[].logicalLocations[]` | `kind: package`, `fullyQualifiedName` the package name |
 | `locations[].physicalLocation` | the manifest path, relative, under `%SRCROOT%`; omitted for `dep-guard check`, which has no file behind it |
@@ -546,20 +519,25 @@ indistinguishable from a real one once uploaded.
 ## Usage
 
 ```
-dep-guard scan --staged --corpus-dir <dir>     # what this commit adds
-dep-guard scan --base main --corpus-dir <dir>  # what this branch adds
-dep-guard scan --corpus-dir <dir>              # audit the whole tree
-dep-guard check <name> --corpus-dir <dir>      # is this one safe to add
-dep-guard init                                 # install the pre-commit hook
+dep-guard scan --staged     # what this commit adds
+dep-guard scan --base main  # what this branch adds
+dep-guard scan              # audit the whole tree
+dep-guard check <name>      # is this one safe to add
+dep-guard init              # install the pre-commit hook
 
 dep-guard scan --base origin/main --trust-base origin/main   # judging a pull request
 ```
 
+`--corpus-dir <dir>` is optional on every command: it points at a corpus you
+built yourself, and the shipped one is used by default.
+
 `--trust-base <ref>` is pull-request mode, on both `scan` and `check`: the
 config and the baseline come from `<ref>` rather than from the tree being
-judged, and a head-side change to either is reported and ignored. It is a
-different question from `--base`, which only decides what the change is
-compared against. See the pull-request section above.
+judged, and a head-side change to either is reported and ignored. The ref
+is also a comparison side for the lockfile set rule, and when it is a
+different tree from the `--base` ref its dependency state is read too. It
+is a different question from `--base`, which decides what the change is
+compared against. See [Pull-request mode](docs/pull-request-mode.md).
 
 `--format json` prints a single result object on stdout with diagnostics on
 stderr, so a consumer can parse stdout alone. `--format sarif` does the
@@ -568,41 +546,32 @@ human-readable report.
 
 Exit codes are the contract: 0 clean, 1 findings at or above the threshold,
 2 something went wrong. A gate that cannot read its own
-inputs fails closed rather than reporting clean.
+inputs fails closed rather than reporting clean. Almost every exit 2 stops
+before a report exists. Four do not. One is a run of any kind where stray
+manifests do not parse (`manifest-parse`): the other manifests are judged
+and reported in text and JSON, the report names the ones that were not, no
+SARIF is written, and the exit is 2 whatever was found (see
+[Lockfile support](docs/lockfile-support.md)). So JSON on stdout is not by
+itself a complete run: check the exit code or `run.couldNotRun`. The other
+three are each on a `--base` or `--trust-base` run: one that left a candidate name unchecked online
+(`online-names-unchecked`), one that kept off the registries a name only
+the pull request says is local (`online-local-name-unconfirmed`, which
+`"onlineUnchecked": "note"` does not downgrade; see
+[Online checks](docs/online-checks.md) for both), and one with a deny list
+and an install it cannot read (`deny-lockfile-unread`; see
+[configuration](docs/configuration.md)). Each of those three prints its
+full report and still exits 2, with `run.couldNotRun` in the JSON and, in
+SARIF, `executionSuccessful: false` and one error notification in the
+single invocation.
 
 Set the threshold with `--fail-on critical|high|medium|low|none`. Default is
 `medium`.
 
 ## Configuration
 
-`.dep-guard.json` at the repo root, overlaid by an optional
-`.dep-guard.local.json`:
-
-```json
-{
-  "failOn": "medium",
-  "online": false,
-  "allow": ["some-package", "@acme/*"],
-  "internalScopes": ["@acme"],
-  "internalPrefixes": ["acme-"],
-  "extraAliases": { "unused-imports": ["eslint-plugin-unused-imports"] },
-  "ignorePaths": ["fixtures"]
-}
-```
-
-Two things worth knowing before you use them. `allow` means "ignore this
-package everywhere" -- it silences every rule except lockfile tampering,
-which is a fact about where bytes come from rather than about the package.
-And `ignorePaths` drops findings before the gate sees them, so a pattern
-broad enough to match everything would switch the tool off; patterns made
-only of wildcards are rejected for that reason.
-
-Every key here, the baseline file beside it, and the scope pins in
-`.npmrc`, are **control inputs**: they decide what dep-guard reports rather
-than what dep-guard is looking at. On a pull-request run they are read from
-the base ref, not from the branch under judgment, so a pull request cannot
-loosen the gate in the commit the gate is weighing. See the pull-request
-section above.
+Configuration: see [docs/configuration.md](docs/configuration.md). The
+`.dep-guard.json` keys, how `ignorePaths` and `allow` behave, and why every
+config key is read from the base ref on a pull request.
 
 ## Building a corpus
 
@@ -612,7 +581,7 @@ published core package, so nothing here is required for normal use --
 this section is for building your own, either to point `--corpus-dir` at
 something newer than the last release's walk or to work on the corpus
 machinery itself. `packages/core/fixtures/corpus` holds a small
-development corpus useful for tests and useless for real work -- it knows
+development corpus useful for tests and useless for real work: it knows
 fifty package names.
 
 The bundled corpus has a cadence, because it decays: every name published
@@ -632,7 +601,9 @@ it wrongly would have bought immunity. Every name in it exists in a registry
 walk this project ran, and cleared a measured floor of ten thousand
 downloads in the last week from npm's own downloads API, at the time the
 file was built. Its header records both, and
-`scripts/refresh-top-list.mjs` is what rebuilds it.
+`scripts/refresh-top-list.mjs` is what rebuilds it. A name our own runs
+reported wrongly can be nominated for it, which grants nothing by itself:
+[CONTRIBUTING.md](./CONTRIBUTING.md) says how, and what is checked.
 
 ## How it compares
 
@@ -653,18 +624,43 @@ them well:
 
 Run it alongside them, not instead of them.
 
+dep-guard checks that a Python name exists on PyPI and does not resemble
+another name your repository uses; it does not look up advisories, which is
+what osv-scanner (the umbrella's vulnerabilities gate) does, and neither
+result stands in for the other.
+
+## Ecosystem coverage
+
+Ecosystem coverage: see [docs/ecosystem-coverage.md](docs/ecosystem-coverage.md).
+npm and Python (PyPI) manifests and lockfiles are read; Go files are not.
+
 ## Lockfile support
 
-Coverage is honest per format rather than uniform. Where a format cannot
-answer a question, the scan says so in a diagnostic instead of staying
-quiet:
+Lockfile support: see [docs/lockfile-support.md](docs/lockfile-support.md).
+Coverage is stated per format, and where a format cannot answer a question
+the scan says so in a diagnostic.
 
-- `package-lock.json` v2 and v3 -- full coverage.
-- `pnpm-lock.yaml` v9+ -- full, except install scripts, which the format
-  stopped recording. Additions to `onlyBuiltDependencies` are used instead.
-- `yarn.lock`, `bun.lock` -- manifest-level checks only. Neither records
-  install scripts, and yarn berry records no resolved URL.
-- `bun.lockb` -- skipped. Undocumented binary format.
+## Part of the Vault & Compass guardrails
+
+<!-- guardrails-family: shared block, keep it identical in dep-guard, vault-guard, intent-guard and conductor -->
+The Vault & Compass guardrails are three gates over an AI-assisted coding
+session, plus an optional umbrella: [dep-guard](https://www.npmjs.com/package/@vaultcompass/dep-guard)
+checks what comes in (hallucinated package names, typosquats, tampered
+lockfile entries),
+[vault-guard](https://www.npmjs.com/package/@vaultcompass/vault-guard) checks
+what goes out (credentials about to be committed), and
+[intent-guard](https://www.npmjs.com/package/@vaultcompass/intent-guard)
+checks the change against what was approved (drift from a frozen intent
+contract, and change budgets). Each one installs, configures and runs on its
+own;
+[conductor](https://www.npmjs.com/package/@vaultcompass/conductor) is the
+optional umbrella that runs them from one policy file, one hook and one
+report, beside two scanners you install yourself:
+[gitleaks](https://github.com/gitleaks/gitleaks) for secrets anywhere in git
+history and [osv-scanner](https://github.com/google/osv-scanner) for known
+vulnerabilities. conductor scans nothing itself and installs nothing that
+is not its own.
+<!-- /guardrails-family -->
 
 ## Development
 
@@ -685,4 +681,4 @@ Adopter feedback is a row in [FINDINGS.md](FINDINGS.md). How to change this repo
 
 ## License
 
-MIT
+MIT. Built by [Vault & Compass](https://vaultcompass.io).

@@ -1,0 +1,8 @@
+# dep-guard popularity nominations. NOT a trust list: a name here has been put
+# forward, and scripts/refresh-top-list.mjs decides whether it is listed.
+#
+# One nomination a line: the npm name, a space, then the recorded dep-guard
+# run that reported it wrongly. Only a run on a repository this project picked
+# can nominate a name. A request from a package's author cannot.
+#
+# See "Nominating a name for the popularity list" in CONTRIBUTING.md.

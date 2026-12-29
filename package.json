@@ -1,6 +1,6 @@
 {
   "name": "@vaultcompass/dep-guard-monorepo",
-  "version": "0.7.0",
+  "version": "0.23.1",
   "private": true,
   "packageManager": "pnpm@9.15.9",
   "engines": {
@@ -10,8 +10,10 @@
     "build": "tsc -b packages/core packages/cli",
     "test": "NODE_OPTIONS=--experimental-vm-modules jest",
     "typecheck": "tsc -b packages/core packages/cli && tsc --noEmit -p tsconfig.test.json",
-    "lint": "pnpm check:public-hygiene",
+    "lint": "pnpm check:public-hygiene && pnpm check:doc-citations",
+    "lint:commits": "node scripts/check-public-hygiene.mjs --commits origin/main..HEAD",
     "check:public-hygiene": "node scripts/check-public-hygiene.mjs",
+    "check:doc-citations": "node scripts/check-doc-citations.mjs",
     "bootstrap:npm": "bash scripts/bootstrap-npm-packages.sh",
     "corpus:build": "node scripts/build-corpus.mjs",
     "corpus:refresh": "node scripts/build-corpus.mjs --refresh",
@@ -24,20 +26,25 @@
     "bench:action-install:update-baseline": "node bench/action-install.mjs --write-baseline"
   },
   "devDependencies": {
-    "@jest/globals": "^30.4.1",
+    "@jest/globals": "^30.5.2",
     "@types/jest": "^30.0.0",
-    "@types/node": "^22.19.0",
-    "@vaultcompass/conductor": "0.4.0",
-    "@vaultcompass/dep-guard": "0.4.0",
-    "@vaultcompass/intent-guard": "1.4.0",
-    "@vaultcompass/vault-guard": "1.7.0",
-    "jest": "^30.4.2",
-    "ts-jest": "^29.4.12",
-    "typescript": "^5.9.3"
+    "@types/node": "^22.20.8",
+    "@vaultcompass/conductor": "1.4.0",
+    "@vaultcompass/dep-guard": "0.23.1",
+    "@vaultcompass/intent-guard": "1.13.1",
+    "@vaultcompass/vault-guard": "1.15.5",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.15",
+    "typescript": "^6.0.3"
   },
   "pnpm": {
+    "onlyBuiltDependencies": [],
     "overrides": {
-      "js-yaml@3": "^3.15.2"
+      "fast-uri": "^3.1.8",
+      "js-yaml@3": "^3.15.2",
+      "cross-spawn@>=7.0.0 <7.1.2": "7.1.2",
+      "glob@>=10.0.0 <14.0.6": "14.0.6",
+      "minimatch@>=7.0.0 <11.0.10": "11.0.10"
     }
   }
 }

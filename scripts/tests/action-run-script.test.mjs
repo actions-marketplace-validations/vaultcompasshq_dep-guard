@@ -51,13 +51,14 @@ const actionYml = action.text;
 const { extractRunScript, evaluateStepEnv, cwdForStep } = action;
 
 const DEFAULT_INPUTS = {
-  version: '0.7.0',
+  version: '0.23.1',
   path: '.',
   online: 'false',
   'fail-on': '',
   'sarif-output': 'dep-guard-results.sarif',
   'upload-sarif': 'true',
   'trust-base': '',
+  base: '',
 };
 
 // A runner: a checkout, a runner temp, and the scanner installed where the
@@ -290,6 +291,31 @@ describe('action.yml "Run dep-guard", under GitHub bash flags', () => {
       invoke({ GITHUB_BASE_REF: 'main' }, { 'trust-base': 'origin/release' })
     ).toContain('--trust-base origin/release');
   });
+
+  test('passes --base by default on a pull_request event, and redirects only off it', () => {
+    // Unlike --trust-base, an explicit `base` input cannot redirect a
+    // pull_request run: the validate step refuses that combination before
+    // this step is ever reached (see "Validate inputs, base" below), because
+    // a pull request could otherwise point comparison at its own head or
+    // branch and empty the delta. This step only proves the argv shape for
+    // the combinations validate would actually let through.
+    const invoke = (env, inputs = {}) =>
+      argvFor({ 'sarif-output': 'args.txt', ...inputs }, env);
+
+    // A push or schedule run: no base ref, no flag, behaviour unchanged.
+    expect(invoke({})).not.toContain('--base');
+
+    // A pull_request run with no explicit `base`: the base branch's
+    // remote-tracking ref, same origin/ prefix reasoning as --trust-base
+    // (a bare "main" would not resolve after a detached-HEAD checkout).
+    expect(invoke({ GITHUB_BASE_REF: 'main' })).toContain('--base origin/main');
+
+    // An explicit `base` input redirects comparison off a pull_request
+    // event, same as `trust-base` does off that event. On a pull_request
+    // event this combination is refused at validate instead of reaching
+    // this step at all; see the describe block below.
+    expect(invoke({}, { base: 'origin/release' })).toContain('--base origin/release');
+  });
 });
 
 // The install step, run for real with npm stubbed.
@@ -328,7 +354,7 @@ describe('action.yml "Install dep-guard outside the workspace"', () => {
   test('installs the pinned version globally, and nothing else', () => {
     const run = runInstall();
     expect(run.status).toBe(0);
-    expect(run.record).toContain('argv=install -g --ignore-scripts @vaultcompass/dep-guard@0.7.0');
+    expect(run.record).toContain('argv=install -g --ignore-scripts @vaultcompass/dep-guard@0.23.1');
   });
 
   test('installs the version the input asked for, not a hardcoded one', () => {
@@ -736,6 +762,57 @@ describe('action.yml "Validate inputs", trust-base', () => {
   });
 });
 
+describe('action.yml "Validate inputs", base', () => {
+  // Deliberately parallel to the trust-base describe block above: `base`
+  // is validated the same way (same charset, same refusal of `off`) even
+  // though it answers a different question (what changed, not whose
+  // config is trusted).
+  const runValidate = (base) => runValidateWith({ base });
+
+  test('refuses `off`, naming what to do instead', () => {
+    const run = runValidate('off');
+    expect(run.status).not.toBe(0);
+    expect(run.stdout).toContain('`base: off` is not supported');
+  });
+
+  test('refuses `off` however it is capitalised', () => {
+    for (const spelling of ['off', 'Off', 'OFF', 'oFf']) {
+      expect(runValidate(spelling).stdout).toContain('is not supported');
+    }
+  });
+
+  test('accepts an empty value and a real ref', () => {
+    expect(runValidate('').status).toBe(0);
+    expect(runValidate('origin/main').status).toBe(0);
+  });
+
+  test('refuses a ref that could be read as a git option', () => {
+    expect(runValidate('--upload-pack=touch').status).not.toBe(0);
+  });
+
+  test('refuses an explicit base on a pull_request event, naming the event default', () => {
+    // Unlike trust-base, base cannot be redirected on a pull_request event:
+    // a pull request could otherwise point the comparison at its own head or
+    // branch and empty the delta. GITHUB_BASE_REF non-empty is the same
+    // pull-request test the run step uses under auto, and this refusal uses
+    // the same ::error:: mechanism as the `off` refusal above.
+    const run = runValidateWith({ base: 'origin/release' }, { GITHUB_BASE_REF: 'main' });
+    expect(run.status).not.toBe(0);
+    expect(run.stdout).toContain('base');
+    expect(run.stdout).toContain('origin/$GITHUB_BASE_REF');
+    expect(run.stdout).toContain('pull_request');
+    expect(run.stdout).toContain('cannot be redirected');
+  });
+
+  test('still accepts an explicit base off a pull_request event', () => {
+    expect(runValidateWith({ base: 'origin/release' }, {}).status).toBe(0);
+  });
+
+  test('still accepts an unset base on a pull_request event', () => {
+    expect(runValidateWith({ base: '' }, { GITHUB_BASE_REF: 'main' }).status).toBe(0);
+  });
+});
+
 // The three numbers DG_TAG_SCANNER is built from, read out of action.yml
 // rather than written down here: a copy in this file would go on agreeing with
 // itself after the action moved.
@@ -746,25 +823,26 @@ function tagScannerPart(part) {
 }
 
 // The same step, with the tag's scanner constant advanced by one minor
-// version: the action as it will be the day a 0.8.0 scanner ships and this tag
+// version: the action as it will be the day a 0.24.0 scanner ships and this tag
 // starts shipping it.
 //
 // This is NOT here because the rule is invisible on the shipped file. It is
-// visible: nine scanners are published below the tag scanner (0.1.0 through
-// 0.6.0), and the first case in the block below drives the unmodified step with
+// visible: thirty-four scanners are published below the tag scanner (0.1.0 through
+// 0.23.0), and the first case in the block below drives the unmodified step with
 // `version: 0.5.9` and watches it refuse. The future constant exists to exercise the comparison
 // at a boundary the published set cannot reach today, one where the refused
-// version is itself in the 0.7.x family and so the minor and patch legs of the
-// comparison do the work. It is not a weakened program: every line of the check
+// version is itself in the 0.10.x family and so the minor leg of the
+// comparison does the work. It is not a weakened program: every line of the check
 // is the shipped one. The replacement is asserted to have MATCHED, so deleting
 // or renaming the constant turns this red rather than silently testing the
 // unmodified script.
 function scriptWithFutureTagScanner() {
   const script = extractRunScript(VALIDATE_STEP);
-  const future = script.replace(
-    /DG_TAG_SCANNER_MINOR=([0-9]+)/,
-    (_all, digits) => `DG_TAG_SCANNER_MINOR=${Number(digits) + 1}`
-  );
+  const future = script
+    .replace(/DG_TAG_SCANNER_MINOR=([0-9]+)/, (_all, digits) => `DG_TAG_SCANNER_MINOR=${Number(digits) + 1}`)
+    // A new minor starts at patch 0, so the future constant is x.(y+1).0
+    // whatever patch the shipped tag is on.
+    .replace(/DG_TAG_SCANNER_PATCH=([0-9]+)/, 'DG_TAG_SCANNER_PATCH=0');
   expect(future).not.toBe(script);
   return future;
 }
@@ -772,8 +850,8 @@ function scriptWithFutureTagScanner() {
 describe('action.yml "Validate inputs", pinning the scanner backward on a pull request', () => {
   test('refuses a below-tag pin on a pull request, on the SHIPPED file', () => {
     // The rule is observable on the unmodified action, so this case proves it
-    // there rather than on a future-constant copy. Ten scanners are published,
-    // 0.1.0 through 0.7.0, so nine of them sit below the tag scanner and every
+    // there rather than on a future-constant copy. Scanners are published,
+    // 0.1.0 through 0.23.0, and this tag ships 0.23.1, so all of them sit below the tag scanner and every
     // one clears the shape check. `0.5.9` stands in for that whole family: a
     // well-formed version, below the constant, refused.
     //
@@ -786,7 +864,7 @@ describe('action.yml "Validate inputs", pinning the scanner backward on a pull r
     expect(refused.status).not.toBe(0);
     // Both numbers, for the same reason the npm floor names both.
     expect(refused.stdout).toContain('0.5.9');
-    expect(refused.stdout).toContain('0.7.0');
+    expect(refused.stdout).toContain('0.23.1');
     expect(refused.stdout).toContain('pull request');
     expect(refused.stdout).toContain('REMOVE the `version` input');
 
@@ -803,16 +881,16 @@ describe('action.yml "Validate inputs", pinning the scanner backward on a pull r
     // exists a pull request can pin back to an older one and be judged by the
     // rule set it chose for itself. `trust-base: off` was refused by name for
     // exactly this reason; the difference is that deleting a security step
-    // reads as deleting a security step, while `version: 0.7.0` reads as
+    // reads as deleting a security step, while `version: 0.10.1` reads as
     // ordinary version management.
     const future = scriptWithFutureTagScanner();
-    const run = runValidateScript(future, { version: '0.7.0' }, { GITHUB_BASE_REF: 'main' });
+    const run = runValidateScript(future, { version: '0.10.1' }, { GITHUB_BASE_REF: 'main' });
     expect(run.status).not.toBe(0);
     // BOTH numbers, for the same reason the npm floor names both: a refusal
     // that does not say which two values disagree sends the reader away to work
     // it out.
-    expect(run.stdout).toContain('0.7.0');
-    expect(run.stdout).toContain('0.8.0');
+    expect(run.stdout).toContain('0.10.1');
+    expect(run.stdout).toContain('0.24.0');
     expect(run.stdout).toContain('pull request');
     // And the remedy, which is to stop pinning at all.
     expect(run.stdout).toContain('REMOVE the `version` input');
@@ -832,11 +910,16 @@ describe('action.yml "Validate inputs", pinning the scanner backward on a pull r
   test('allows pinning forward on a pull request, and orders numerically', () => {
     // Pinning FORWARD stays allowed, on the rule's unenforced assumption that a
     // newer scanner is at least as strict; forward pins are not bounded.
-    // `0.10.0` is the case a lexicographic comparison gets wrong: it sorts
-    // below `0.8.0` as text and above it as a version, and refusing it would
-    // refuse the very direction this rule exists to leave open.
+    // The future constant itself is `0.24.0` this cycle, and the shipped tag
+    // scanner is `0.23.1`: both are two-digit minors, which sort below a
+    // single-digit minor like `0.9.0` as text despite being the larger
+    // version. This forward-only test does not distinguish numeric from text
+    // ordering on its own, since every value listed is above the constant either
+    // way; the trap is caught by the shipped-file refusal case (0.5.9 against
+    // 0.23.1 must be refused, which a text comparison would allow, since
+    // "0.5.9" sorts above "0.23.1" as text).
     const future = scriptWithFutureTagScanner();
-    for (const ok of ['0.8.0', '0.8.1', '0.9.0', '0.10.0', '1.0.0', '10.0.0']) {
+    for (const ok of ['0.24.0', '0.24.1', '0.25.0', '1.0.0', '10.0.0']) {
       expect([
         ok,
         runValidateScript(future, { version: ok }, { GITHUB_BASE_REF: 'main' }).status,
@@ -851,7 +934,31 @@ describe('action.yml "Validate inputs", pinning the scanner backward on a pull r
     const shipped = `${tagScannerPart('MAJOR')}.${tagScannerPart('MINOR')}.${tagScannerPart('PATCH')}`;
     expect(runValidateWith({ version: shipped }, { GITHUB_BASE_REF: 'main' }).status).toBe(0);
     expect(runValidateWith({}, { GITHUB_BASE_REF: 'main' }).status).toBe(0);
-    for (const ok of ['0.7.0', '0.7.1', '0.10.0', '1.0.0']) {
+    // 0.11.0 is the withdrawn release, and 0.23.0 is the release this tag
+    // replaces, so both sit below the tag scanner and are refused on a pull
+    // request like any older pin. 0.23.0 is also the one published version
+    // with the tag's own major.minor and a lower patch, so its refusal is the
+    // patch leg of the comparison deciding, on the unmodified step.
+    expect(runValidateWith({ version: '0.11.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.12.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.13.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.14.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.15.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.16.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.16.1' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.17.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.18.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.18.1' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.18.2' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.19.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.20.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.20.1' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.21.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.22.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.22.1' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.22.2' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    expect(runValidateWith({ version: '0.23.0' }, { GITHUB_BASE_REF: 'main' }).status).not.toBe(0);
+    for (const ok of ['0.23.1', '0.23.2', '1.0.0']) {
       expect([ok, runValidateWith({ version: ok }, { GITHUB_BASE_REF: 'main' }).status]).toEqual([
         ok,
         0,

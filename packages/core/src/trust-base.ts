@@ -52,10 +52,12 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { BASELINE_FILE, parseBaseline } from './baseline.js';
-import type { ResolvedConfig } from './checks/types.js';
-import { CONFIG_FILE, LOCAL_CONFIG_FILE, loadConfigFromTexts } from './config.js';
+import type { DenyEntry, ResolvedConfig } from './checks/types.js';
+import { CONFIG_FILE, LOCAL_CONFIG_FILE, denyEntryKey, loadConfigFromTexts, normalizedDenyName } from './config.js';
+import { gitEnv } from './git-env.js';
 import { NPMRC, isUsableRef } from './git-source.js';
-import { parseNpmrcPins } from './state.js';
+import { parseNpmrcDefaultRegistry, parseNpmrcPins } from './state.js';
+import { withoutByteOrderMark } from './text.js';
 import { DepGuardError } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -134,11 +136,28 @@ export interface TrustedControls {
    * has anything to compare against, which is why they come from the base.
    */
   npmrcPins: Map<string, string>;
+  /**
+   * The base ref's .npmrc unscoped default registry, or null when the base
+   * carries none. Sourced from the base for the same reason npmrcPins is:
+   * online/publish-age.ts's isNonPublicResolution treats a resolved
+   * lockfile entry with no resolvedUrl as private only when this names a
+   * non-public registry, so a pull request that ADDED or CHANGED this line
+   * would otherwise be able to silence publish-age's check of a package it
+   * introduces via a pnpm integrity-only resolution -- the exact "control
+   * input a pull request can rewrite" this base-sourcing pattern exists to
+   * close.
+   */
+  npmrcDefaultRegistry: string | null;
   /** True when the head proposes a different config. */
   configChanged: boolean;
   /** True when the head proposes a different baseline. */
   baselineChanged: boolean;
-  /** True when the head proposes different .npmrc scope pins. */
+  /**
+   * True when the head proposes different .npmrc scope pins, a different
+   * unscoped default registry, or a shape change (issue #66 added the
+   * default-registry half: editing only that line changes neither the pins
+   * nor the shape, and used to be reported as no change at all).
+   */
   npmrcChanged: boolean;
   /** How the head changed the SHAPE of a config file, or null. */
   configShapeChange: ControlShapeChange | null;
@@ -162,6 +181,7 @@ async function git(root: string, args: string[]): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync('git', args, {
       cwd: root,
+      env: gitEnv(),
       encoding: 'utf8',
       maxBuffer: MAX_GIT_OUTPUT_BYTES,
       windowsHide: true,
@@ -285,11 +305,77 @@ export async function assertTrustBaseUsable(root: string, ref: string): Promise<
     throw new DepGuardError(
       `refusing "${ref}" as the trust base: it is a different commit from HEAD but carries ` +
         `an identical tree (${headTree}), so every control input would come from the tree ` +
-        'being judged and there would be nothing for pull-request mode to compare. A pull ' +
-        "request's merge ref looks exactly like this when the base has not moved. Pass the " +
-        'base branch (for example origin/main), not the head or merge commit. Nothing was ' +
-        'checked.',
+        'being judged and there would be nothing for pull-request mode to compare. This is ' +
+        "what a pull request's head commit looks like against its merge commit when the base " +
+        'has not moved since the fork, because the merge then carries the head tree, and what ' +
+        'the base branch looks like against a pull request with no net change. Pass the base ' +
+        'branch (for example origin/main), not the head or merge commit. Nothing was checked.',
       'trust-base-same-tree'
+    );
+  }
+}
+
+/**
+ * Refuse an explicit `--base` that resolves to the same commit or the same
+ * tree as HEAD, when `--trust-base` is also present (issue #64).
+ *
+ * `assertTrustBaseUsable` already refuses a trust base that IS the head
+ * commit or shares its tree, because a trust base drawn from the tree under
+ * judgment puts the whole boundary back where it started. `--base` has the
+ * companion failure: on an event that sets no GITHUB_BASE_REF (`push`,
+ * `merge_group`), an explicit `--base` of HEAD is not caught by anything
+ * pull-request mode does today, and it is quieter than a misconfigured
+ * trust base -- the run does not fail, it just computes an empty delta,
+ * because HEAD compared against itself has nothing changed. Every
+ * comparison-based signal goes quiet with no diagnostic saying why.
+ *
+ * Reuses the exact same commit/tree resolution `assertTrustBaseUsable`
+ * uses, for the same reason that function compares resolved commits and
+ * trees rather than ref spellings: two different names (a branch, a tag, a
+ * raw SHA) for one commit are one hole, and a merge ref can carry an
+ * identical tree under a different commit whenever the base has not moved.
+ *
+ * Deliberately narrow. This is not called when `--trust-base` is absent:
+ * comparing the dirty working tree against HEAD with a bare `--base HEAD`
+ * and no `--trust-base` is a legitimate local operation (the case issue
+ * #64 explicitly carves out), and refusing an unresolvable `--base` ref at
+ * all is loadStates' job, not this function's -- a ref that does not
+ * resolve here is left alone so that the existing, more specific
+ * unresolvable-ref failure is the one a user sees.
+ */
+export async function assertBaseNotHeadUnderTrustBase(root: string, baseRef: string): Promise<void> {
+  const base = await resolve(root, baseRef, 'commit');
+  if (base === null) {
+    // An unresolvable --base is loadStates' failure to raise, not this
+    // one's -- returning here lets that happen with its own, more specific
+    // message rather than a confusing one about HEAD.
+    return;
+  }
+  const head = await resolve(root, 'HEAD', 'commit');
+  if (head === null) {
+    // No head commit to compare against at all; loadStates will fail on
+    // this long before it matters which message explains it.
+    return;
+  }
+  if (base === head) {
+    throw new DepGuardError(
+      `refusing "--base ${baseRef}" together with --trust-base: it resolves to ${head}, the ` +
+        'same commit as HEAD, so the comparison base is the tree being judged and every ' +
+        'dependency would read as unchanged. Pass the branch this change is actually based ' +
+        'on. Nothing was checked.',
+      'base-is-head'
+    );
+  }
+
+  const baseTree = await resolve(root, baseRef, 'tree');
+  const headTree = await resolve(root, 'HEAD', 'tree');
+  if (baseTree !== null && headTree !== null && baseTree === headTree) {
+    throw new DepGuardError(
+      `refusing "--base ${baseRef}" together with --trust-base: it is a different commit from ` +
+        `HEAD but carries an identical tree (${headTree}), so the comparison base is the tree ` +
+        'being judged and every dependency would read as unchanged. Pass the branch this ' +
+        'change is actually based on. Nothing was checked.',
+      'base-same-tree'
     );
   }
 }
@@ -385,7 +471,10 @@ function documentsDiffer(base: string | null, head: string | null): boolean {
     return true;
   }
   try {
-    return JSON.stringify(JSON.parse(base) ?? null) !== JSON.stringify(JSON.parse(head) ?? null);
+    return (
+      JSON.stringify(JSON.parse(withoutByteOrderMark(base)) ?? null) !==
+      JSON.stringify(JSON.parse(withoutByteOrderMark(head)) ?? null)
+    );
   } catch {
     return base !== head;
   }
@@ -479,6 +568,70 @@ export const UNPARSEABLE_CONFIG_DETAIL = 'head config could not be parsed';
  * this line exists to remove, and the unparseable case below was the other
  * half of it.
  */
+// The deny list's part of a config change, in the reverse direction of
+// allow's: a ban the head would lift is NAMED, since that is what a reviewer
+// has to see, and a ban the head adds is COUNTED. A lift is a base entry the
+// head has no entry for under the same normalised name, or listed versions
+// the head's entries for that name no longer cover; a case-only rename of an
+// npm name is not one. A reason or reviewBy edit alone is said once.
+function describeDenyChange(base: ResolvedConfig, head: ResolvedConfig): string[] {
+  const baseDeny = base.deny ?? [];
+  const headDeny = head.deny ?? [];
+  const parts: string[] = [];
+  const headByName = new Map<string, DenyEntry[]>();
+  for (const entry of headDeny) {
+    const name = normalizedDenyName(entry.name);
+    headByName.set(name, [...(headByName.get(name) ?? []), entry]);
+  }
+  const lifts: string[] = [];
+  for (const entry of baseDeny) {
+    const same = headByName.get(normalizedDenyName(entry.name)) ?? [];
+    if (same.some((candidate) => candidate.versions === undefined)) {
+      continue;
+    }
+    if (entry.versions === undefined) {
+      lifts.push(same.length === 0 ? entry.name : `${entry.name} (every version the head does not list)`);
+      continue;
+    }
+    const covered = new Set(same.flatMap((candidate) => (candidate.versions ?? []).map((version) => version.trim())));
+    const dropped = entry.versions.map((version) => version.trim()).filter((version) => !covered.has(version));
+    if (dropped.length > 0) {
+      lifts.push(`${entry.name}@${dropped.join('|')}`);
+    }
+  }
+  if (lifts.length > 0) {
+    parts.push(`proposed: lift deny ${nameList(lifts)}`);
+  }
+  const baseKeys = new Map(baseDeny.map((entry) => [denyEntryKey(entry), entry]));
+  const added = headDeny.filter((entry) => !baseKeys.has(denyEntryKey(entry))).length;
+  if (added > 0) {
+    parts.push(`${added} deny entr${added === 1 ? 'y' : 'ies'} added`);
+  }
+  const reworded = headDeny.some((entry) => {
+    const earlier = baseKeys.get(denyEntryKey(entry));
+    return earlier !== undefined && (earlier.reason !== entry.reason || earlier.reviewBy !== entry.reviewBy);
+  });
+  if (reworded) {
+    parts.push('deny reasons changed');
+  }
+  if ((base.denyUnreadLockfiles ?? 'fail') !== (head.denyUnreadLockfiles ?? 'fail')) {
+    parts.push(`denyUnreadLockfiles set to ${head.denyUnreadLockfiles ?? 'fail'}`);
+  }
+  // An acknowledgement accepts a gap, so like a lift it is NAMED; one the
+  // head drops only tightens, so it is counted.
+  const baseAcks = new Set(base.denyUnreadAcknowledged ?? []);
+  const headAcks = new Set(head.denyUnreadAcknowledged ?? []);
+  const accepted = [...headAcks].filter((entry) => !baseAcks.has(entry)).sort();
+  if (accepted.length > 0) {
+    parts.push(`proposed: accept unread lockfile ${nameList(accepted)}`);
+  }
+  const withdrawn = [...baseAcks].filter((entry) => !headAcks.has(entry)).length;
+  if (withdrawn > 0) {
+    parts.push(`${withdrawn} unread lockfile acknowledgement${withdrawn === 1 ? '' : 's'} removed`);
+  }
+  return parts;
+}
+
 function describeConfigChange(base: ResolvedConfig, head: ResolvedConfig | null): string | null {
   // Null means the head config did not parse or did not validate. The run
   // used the base config regardless, so nothing about the verdict changes
@@ -523,11 +676,37 @@ function describeConfigChange(base: ResolvedConfig, head: ResolvedConfig | null)
     parts.push(`online set to ${head.online}`);
   }
 
+  const acknowledged = addedEntries(base.acknowledgedLockfiles ?? [], head.acknowledgedLockfiles ?? []);
+  if (acknowledged.length > 0) {
+    parts.push(`proposed: acknowledgedLockfiles ${nameList(acknowledged)}`);
+  }
+
+  const minAgeAllow = addedEntries(base.minAgeAllow, head.minAgeAllow);
+  if (minAgeAllow.length > 0) {
+    parts.push(`proposed: minAgeAllow ${nameList(minAgeAllow)}`);
+  }
+
+  if (base.minAgeDays !== head.minAgeDays) {
+    const direction = head.minAgeDays < base.minAgeDays ? 'lowered' : 'raised';
+    parts.push(`minAgeDays ${direction} to ${head.minAgeDays}`);
+  }
+
+  if (base.onlineBudgetMs !== head.onlineBudgetMs) {
+    const value = head.onlineBudgetMs === undefined ? 'the default' : `${head.onlineBudgetMs}`;
+    parts.push(`onlineBudgetMs set to ${value}`);
+  }
+
+  if ((base.onlineUnchecked ?? 'fail') !== (head.onlineUnchecked ?? 'fail')) {
+    parts.push(`onlineUnchecked set to ${head.onlineUnchecked ?? 'fail'}`);
+  }
+
   if (JSON.stringify(base.extraAliases) !== JSON.stringify(head.extraAliases)) {
     parts.push('extraAliases changed');
   }
 
-  // Removals, counted across the four list keys rather than named. A pull
+  parts.push(...describeDenyChange(base, head));
+
+  // Removals, counted across the six list keys rather than named. A pull
   // request that only removes entries is TIGHTENING the gate, which is not
   // a warning, but it still has to be distinguishable from a change this
   // function could not describe at all.
@@ -535,7 +714,9 @@ function describeConfigChange(base: ResolvedConfig, head: ResolvedConfig | null)
     addedEntries(head.allow, base.allow).length +
     addedEntries(head.ignorePaths, base.ignorePaths).length +
     addedEntries(head.internalScopes, base.internalScopes).length +
-    addedEntries(head.internalPrefixes, base.internalPrefixes).length;
+    addedEntries(head.internalPrefixes, base.internalPrefixes).length +
+    addedEntries(head.minAgeAllow, base.minAgeAllow).length +
+    addedEntries(head.acknowledgedLockfiles ?? [], base.acknowledgedLockfiles ?? []).length;
   if (removed > 0) {
     parts.push(`${removed} entries removed`);
   }
@@ -569,10 +750,22 @@ function pinsDiffer(base: Map<string, string>, head: Map<string, string>): boole
   return false;
 }
 
-/** The short parenthetical for an .npmrc proposal, or null. */
+/**
+ * The short parenthetical for an .npmrc proposal, or null.
+ *
+ * Takes the unscoped default registry alongside the scope pins (issue #66):
+ * `npmrcChanged` ORs in a difference between `baseDefaultRegistry` and
+ * `headDefaultRegistry` (see its own computation below), and a pull request
+ * that touches only that line -- no scope pin added, removed, or repointed --
+ * would otherwise reach here with all three pin-derived lists empty and
+ * report nothing at all, which is the same "control input changed, report
+ * says no" misreport this whole file exists to close.
+ */
 function describeNpmrcChange(
   base: Map<string, string>,
-  head: Map<string, string>
+  head: Map<string, string>,
+  baseDefaultRegistry: string | null,
+  headDefaultRegistry: string | null
 ): string | null {
   const added: string[] = [];
   const removed: string[] = [];
@@ -600,6 +793,9 @@ function describeNpmrcChange(
   }
   if (added.length > 0) {
     parts.push(`proposed: pin ${nameList(added.sort())}`);
+  }
+  if (baseDefaultRegistry !== headDefaultRegistry) {
+    parts.push('proposed: default registry changed');
   }
   return parts.length === 0 ? null : parts.join('; ');
 }
@@ -688,6 +884,22 @@ function tryBaseline(text: string | null): Set<string> | null {
  * request proposes, and reporting it as such would make every dirty
  * working tree look like an attempted mute.
  */
+/**
+ * The config committed at a ref (.dep-guard.json with its local overlay),
+ * validated exactly as the trust base's is. Used to read the lockfile
+ * acknowledgements from the comparison side of a run that has no trust
+ * base: the --base ref, or HEAD for a staged scan.
+ */
+export async function loadConfigAtRef(root: string, ref: string): Promise<ResolvedConfig> {
+  const [config, local] = await Promise.all([
+    readControlFileAtRef(root, ref, CONFIG_FILE),
+    readControlFileAtRef(root, ref, LOCAL_CONFIG_FILE),
+  ]);
+  assertBaseIsRegularFile(config, ref, 'config-invalid');
+  assertBaseIsRegularFile(local, ref, 'config-invalid');
+  return loadConfigFromTexts(config === null ? null : config.text, local === null ? null : local.text, ref);
+}
+
 export async function loadTrustedControls(root: string, ref: string): Promise<TrustedControls> {
   await assertTrustBaseUsable(root, ref);
 
@@ -739,6 +951,18 @@ export async function loadTrustedControls(root: string, ref: string): Promise<Tr
   const headNpmrcPins = parseNpmrcPins(
     headNpmrcFile !== null && isRegularFileMode(headNpmrcFile.mode) ? headNpmrcFile.text : null
   );
+  // Same base-file text already validated above; no second read.
+  const npmrcDefaultRegistry = parseNpmrcDefaultRegistry(
+    baseNpmrcFile === null ? null : baseNpmrcFile.text
+  );
+  // The head side of the same comparison (issue #66): read the same way
+  // headNpmrcPins is, including the isRegularFileMode guard, so a head
+  // .npmrc turned into a symlink is not read as though its target's text
+  // were the default registry line (npmrcShapeChange below is what reports
+  // that case; this is purely the CONTENT comparison's other half).
+  const headNpmrcDefaultRegistry = parseNpmrcDefaultRegistry(
+    headNpmrcFile !== null && isRegularFileMode(headNpmrcFile.mode) ? headNpmrcFile.text : null
+  );
 
   // The config input is the PAIR of files, because that is what the
   // overlay makes it. A pull request that leaves .dep-guard.json alone and
@@ -763,12 +987,21 @@ export async function loadTrustedControls(root: string, ref: string): Promise<Tr
   );
   const baselineChanged = baselineContentChanged || baselineShapeChange !== null;
 
-  // Pins OR shape, the same pairing as the other two. The shape half is
-  // what catches an .npmrc turned into a symlink whose target carries the
-  // base's exact pins: the pin comparison sees no difference at all, and
-  // the link target can be widened later in a diff that never mentions
-  // .npmrc.
-  const npmrcChanged = pinsDiffer(npmrcPins, headNpmrcPins) || npmrcShapeChange !== null;
+  // Pins, OR the default registry, OR shape. The shape half is what catches
+  // an .npmrc turned into a symlink whose target carries the base's exact
+  // pins: the pin comparison sees no difference at all, and the link target
+  // can be widened later in a diff that never mentions .npmrc. The default
+  // registry half closes issue #66: a pull request that edits only the
+  // unscoped `registry=` line changes neither a scope pin nor the file's
+  // shape, so without this it was reported as no change at all while
+  // silently deciding a different answer for online/publish-age.ts's
+  // isNonPublicResolution (and, since #70, unknown-package's and
+  // registered-squat's shared isNonPublicName) on every pnpm-resolved or
+  // no-.npmrc-pin package in the repository.
+  const npmrcChanged =
+    pinsDiffer(npmrcPins, headNpmrcPins) ||
+    npmrcShapeChange !== null ||
+    npmrcDefaultRegistry !== headNpmrcDefaultRegistry;
 
   // "Added" is the first-adoption case: the head carries a control input
   // the base does not. The run uses the defaults (or an empty baseline),
@@ -808,8 +1041,14 @@ export async function loadTrustedControls(root: string, ref: string): Promise<Tr
   if (npmrcChanged) {
     proposals.push(
       npmrcAdded
-        ? withDetail(NPMRC_ADDED_LINE, describeNpmrcChange(npmrcPins, headNpmrcPins))
-        : withDetail(NPMRC_PROPOSAL_LINE, describeNpmrcChange(npmrcPins, headNpmrcPins))
+        ? withDetail(
+            NPMRC_ADDED_LINE,
+            describeNpmrcChange(npmrcPins, headNpmrcPins, npmrcDefaultRegistry, headNpmrcDefaultRegistry)
+          )
+        : withDetail(
+            NPMRC_PROPOSAL_LINE,
+            describeNpmrcChange(npmrcPins, headNpmrcPins, npmrcDefaultRegistry, headNpmrcDefaultRegistry)
+          )
     );
   }
   if (npmrcShapeChange !== null) {
@@ -821,6 +1060,7 @@ export async function loadTrustedControls(root: string, ref: string): Promise<Tr
     config,
     baseline,
     npmrcPins,
+    npmrcDefaultRegistry,
     configChanged,
     baselineChanged,
     npmrcChanged,

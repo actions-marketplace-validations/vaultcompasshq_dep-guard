@@ -11,6 +11,13 @@ on:
   push:
     branches: [main]
 
+# A new push to the same pull request stops the run for the push before it.
+# Every other run has a group of its own, so no push, tag or scheduled run
+# is cancelled or replaced while pending.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -20,15 +27,18 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Setup pnpm
-      uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 22.x
+        check-latest: true
         cache: 'pnpm'
 
     - name: Install dependencies
@@ -88,34 +98,43 @@ jobs:
         echo "Checked $count commit(s) for bot co-author trailers; none found."
 
     - name: Checkout code
-      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        persist-credentials: false
         # Required. The intent gate measures this branch against its merge
         # base, and a shallow checkout has no merge base to diff against.
         # That gate fails closed rather than checking an empty path set,
         # because an empty path set is what a passing gate looks like.
         fetch-depth: 0
 
-    - name: Setup pnpm
-      uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
-
+    # The action needs Node and npm from the caller; nothing else. No pnpm
+    # and no dependency cache: package-manager-cache is off so that a head
+    # whose package.json names npm as its package manager cannot turn a
+    # cache restore on here either.
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 22.x
-        cache: 'pnpm'
+        check-latest: true
+        package-manager-cache: false
 
-    - name: Install dependencies
-      run: pnpm install --frozen-lockfile
-
+    # NOTHING FROM THE PULL REQUEST RUNS BEFORE THE ACTION IN THIS JOB. No
+    # pnpm install, build, test or repository script: an install runs the
+    # head's own root lifecycle scripts, which could write GITHUB_ENV,
+    # GITHUB_PATH or the runner temp directory before the gates start, and
+    # then the pull request picks the program that judges it. The action
+    # installs the gates itself, at its own pins, outside the workspace.
+    # The install and build belong to the ci job above. Pinned by
+    # .github/workflows hardening in scripts/tests/release-kind.test.mjs.
     - name: Run the guardrail gates
       id: conductor
-      uses: vaultcompasshq/conductor@45d2ecc2213244408495c22d0b8da1dc0f1ed288 # v0.4.0
+      uses: vaultcompasshq/conductor@815242c75a157a7351acaf0c45274ef251be8289 # v1.4.0
       with:
+        dep-guard-version: 0.23.1
         output: conductor.sarif
 
     - name: Upload the SARIF log
-      uses: github/codeql-action/upload-sarif@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       # Always: the log is most worth having on the run that failed.
       if: always()
       # The sarif path is published BEFORE the gates run, so on the exit 2

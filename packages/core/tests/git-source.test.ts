@@ -283,7 +283,7 @@ describe('lockfile detection', () => {
 
     expect(after.lockfile?.format).toBe('npm');
     expect(after.lockfile?.path).toBe('package-lock.json');
-    expect(after.lockfile?.entries.get('left-pad')).toEqual([{ version: '1.0.0' }]);
+    expect(after.lockfile?.entries.get('left-pad')).toEqual([{ lockPath: 'node_modules/left-pad', version: '1.0.0' }]);
   });
 
   test('pnpm-lock.yaml parses as pnpm', async () => {
@@ -367,6 +367,54 @@ describe('manifest discovery', () => {
     ]);
   });
 
+  test('a workspace member under a skipped directory name is still read', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['vendor/*'] }));
+    await write(
+      'vendor/pkg/package.json',
+      JSON.stringify({ name: 'pkg', dependencies: { 'left-pad': '1.0.0' } })
+    );
+
+    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
+
+    expect(manifestPaths(after)).toContain('vendor/pkg/package.json');
+    expect(specifierOf(after, 'vendor/pkg/package.json', 'left-pad')).toBe('1.0.0');
+    expect(diagnostics.map((diagnostic) => diagnostic.code)).not.toContain('manifest-skipped-dirname');
+  });
+
+  test('a stray manifest under a skipped directory name is not read, and the skip is named', async () => {
+    await write('package.json', manifestJson({}));
+    await write(
+      'vendor/package.json',
+      JSON.stringify({ name: 'stray', dependencies: { 'left-pad': '1.0.0' } })
+    );
+
+    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
+
+    expect(manifestPaths(after)).toEqual(['package.json']);
+    const notice = diagnostics.find((diagnostic) => diagnostic.code === 'manifest-skipped-dirname');
+    expect(notice?.message).toContain('vendor/package.json');
+    expect(notice?.message).toContain('vendor');
+  });
+
+  test('a lockfile under a skipped directory name stays in the inventory', async () => {
+    await write('package.json', manifestJson({}));
+    await write(
+      'tools/build/package-lock.json',
+      JSON.stringify({
+        name: 'build',
+        lockfileVersion: 3,
+        packages: { '': { name: 'build' } },
+      })
+    );
+    await commitAll('first');
+
+    const { after } = await loadStates(repo, { kind: 'audit' });
+
+    const entry = after.lockfileInventory?.find((item) => item.path === 'tools/build/package-lock.json');
+    expect(entry).toBeDefined();
+    expect(entry?.read).toBe(true);
+  });
+
   test('expands the object form of the npm workspaces field', async () => {
     await write('package.json', manifestJson({}, { workspaces: { packages: ['apps/*'] } }));
     await write('apps/site/package.json', JSON.stringify({ name: 'site' }));
@@ -376,7 +424,7 @@ describe('manifest discovery', () => {
     expect(manifestPaths(after)).toEqual(['package.json', 'apps/site/package.json'].sort());
   });
 
-  test('expands the pnpm-workspace.yaml packages list and honours exclusions', async () => {
+  test('a negated pnpm workspace pattern does not hide that package.json', async () => {
     await write('package.json', manifestJson({}));
     await write(
       'pnpm-workspace.yaml',
@@ -387,7 +435,14 @@ describe('manifest discovery', () => {
 
     const { after } = await loadStates(repo, { kind: 'audit' });
 
-    expect(manifestPaths(after)).toEqual(['package.json', 'packages/a/package.json']);
+    // Workspace exclusions still shape which directories the glob names.
+    // They no longer decide which manifests are read: a package.json on
+    // disk is resolved whether or not a workspace pattern names it.
+    expect(manifestPaths(after)).toEqual([
+      'package.json',
+      'packages/a/package.json',
+      'packages/ignored/package.json',
+    ]);
   });
 
   test('a package listed by both workspace sources is discovered once', async () => {
@@ -400,45 +455,212 @@ describe('manifest discovery', () => {
     expect(manifestPaths(after)).toEqual(['package.json', 'packages/a/package.json']);
   });
 
-  test('a workspace glob that escapes the repository root is ignored and reported', async () => {
-    await write('package.json', manifestJson({}, { workspaces: ['../*', '/etc/*'] }));
+  test('a workspace pattern reaching outside the repository root is could-not-run', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['../*'] }));
 
-    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
-
-    expect(manifestPaths(after)).toEqual(['package.json']);
-    expect(diagnostics.filter((d) => d.code === 'workspace-glob-unsupported')).toHaveLength(2);
+    await expect(loadStates(repo, { kind: 'audit' })).rejects.toMatchObject({
+      code: 'workspace-glob-unexpandable',
+    });
   });
 
-  test('a workspace glob containing a backslash is ignored and reported', async () => {
-    // path.join treats a backslash as a separator on win32, so a pattern
-    // this shape would escape a containment check that only splits on "/".
+  test('a backslash in a workspace pattern reads as a separator, so "..\\evil" is could-not-run', async () => {
     await write('package.json', manifestJson({}, { workspaces: ['..\\evil'] }));
 
-    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
-
-    expect(manifestPaths(after)).toEqual(['package.json']);
-    expect(diagnostics.map((d) => d.code)).toContain('workspace-glob-unsupported');
+    await expect(loadStates(repo, { kind: 'audit' })).rejects.toMatchObject({
+      code: 'workspace-glob-unexpandable',
+    });
   });
 
-  test('a wildcard outside the final segment discovers nothing and says so', async () => {
+  test('a workspace pattern naming a drive is could-not-run', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['C:/packages/*'] }));
+
+    await expect(loadStates(repo, { kind: 'audit' })).rejects.toMatchObject({
+      code: 'workspace-glob-unexpandable',
+    });
+  });
+
+  // `dirs` is what npm 10.9.8's own workspace mapper
+  // (@npmcli/map-workspaces) returns for the same tree and the same
+  // "workspaces" list. The scan no longer stops at that list: every
+  // package.json in the tree is resolved, and a pattern npm cannot
+  // expand still aborts.
+  describe('package.json workspaces resolve to the directories npm maps', () => {
+    const TREE = ['packages/a', 'packages/b', 'packages/b/a', 'packages/b/c', 'packages/c', 'apps/web', 'packages/.hidden'];
+    const NPM_MAPS: Array<[string[], string[]]> = [
+      [['packages/*'], ['packages/a', 'packages/b', 'packages/c']],
+      [['/packages/a'], ['packages/a']],
+      [['//packages/a'], ['packages/a']],
+      [['./packages/a'], ['packages/a']],
+      [['././packages/a'], []],
+      [['packages\\a'], ['packages/a']],
+      [['!!packages/a'], ['packages/a']],
+      [['packages/*', '!packages/b'], ['packages/a', 'packages/c']],
+      [['packages/**', '!packages/b/**'], ['packages/a', 'packages/c']],
+      [['packages/**', '!packages/b/**', 'packages/b/a'], ['packages/a', 'packages/b', 'packages/b/a', 'packages/b/c', 'packages/c']],
+      [['packages/b/a', 'packages/**', '!packages/b/**'], ['packages/a', 'packages/c']],
+      [['packages/*', '!packages/b', 'packages/b'], ['packages/a', 'packages/b', 'packages/c']],
+      [['packages/*', '!!!packages/b'], ['packages/a', 'packages/c']],
+      [['packages/**'], ['packages/a', 'packages/b', 'packages/b/a', 'packages/b/c', 'packages/c']],
+      [['**'], ['apps/web', 'packages/a', 'packages/b', 'packages/b/a', 'packages/b/c', 'packages/c']],
+      [['packages/*/'], ['packages/a', 'packages/b', 'packages/c']],
+      [['packages/./*'], []],
+      [['packages//a'], ['packages/a']],
+      [['packages/*/a'], ['packages/b/a']],
+      [['packages/*', '!packages\\b'], ['packages/a', 'packages/b', 'packages/c']],
+      [['packages/*', '!/packages/b'], ['packages/a', 'packages/c']],
+      [['.'], []],
+      [['packages/**', '!packages/b'], ['packages/a', 'packages/b/a', 'packages/b/c', 'packages/c']],
+      [['packages/**', '!packages/b/'], ['packages/a', 'packages/b/a', 'packages/b/c', 'packages/c']],
+      [['packages/**', '!packages/*'], []],
+      [['packages/**', '!**/a'], ['packages/b', 'packages/b/c', 'packages/c']],
+      [['packages/**', '!packages/b/*'], ['packages/a', 'packages/b', 'packages/c']],
+      [['packages/*', '!packages/b/**'], ['packages/a', 'packages/c']],
+      [['packages/**', '!packages/**', 'packages/b/c'], ['packages/a', 'packages/b', 'packages/b/a', 'packages/b/c', 'packages/c']],
+      [['packages/.*'], ['packages/.hidden']],
+      [['packages/.hidden'], ['packages/.hidden']],
+      [['packages/*', 'packages/a'], ['packages/a', 'packages/b', 'packages/c']],
+      [['apps/web', '!apps/**', 'apps/web'], ['apps/web']],
+    ];
+
+    for (const [workspaces, dirs] of NPM_MAPS) {
+      test(`${JSON.stringify(workspaces)} still resolves every package.json`, async () => {
+        await write('package.json', manifestJson({}, { workspaces }));
+        for (const dir of TREE) {
+          await write(`${dir}/package.json`, JSON.stringify({ name: dir.replace(/\//g, '-') }));
+        }
+        await git('add', '-A');
+
+        const everyManifest = ['package.json', ...TREE.map((dir) => `${dir}/package.json`)].sort();
+        for (const mode of [{ kind: 'audit' as const }, { kind: 'staged' as const }]) {
+          const { after } = await loadStates(repo, mode);
+          // The glob still has to parse (a pattern npm cannot expand
+          // aborts). It no longer limits the scan: every package.json is
+          // resolved, including ones the pattern would leave out.
+          expect(manifestPaths(after)).toEqual(everyManifest);
+          expect(dirs.every((dir) => everyManifest.includes(`${dir}/package.json`))).toBe(true);
+        }
+      });
+    }
+  });
+
+  test('a wildcard outside the final segment is expanded', async () => {
     await write('package.json', manifestJson({}, { workspaces: ['packages/*/inner'] }));
     await write('packages/a/inner/package.json', JSON.stringify({ name: 'inner' }));
 
     const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
 
-    expect(manifestPaths(after)).toEqual(['package.json']);
-    expect(diagnostics.map((d) => d.code)).toContain('workspace-glob-unsupported');
+    expect(manifestPaths(after)).toEqual(['package.json', 'packages/a/inner/package.json']);
+    expect(diagnostics.map((d) => d.code)).not.toContain('workspace-glob-unsupported');
   });
 
-  test('a trailing double star expands one level and reports the deeper miss', async () => {
+  test('a wildcard in two segments is expanded, on a git side as well as the working tree', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['packages/*/*'] }));
+    await write('packages/group/app/package.json', JSON.stringify({ name: 'app' }));
+    await git('add', '-A');
+
+    const { after } = await loadStates(repo, { kind: 'staged' });
+    expect(manifestPaths(after)).toEqual(['package.json', 'packages/group/app/package.json']);
+    const audit = await loadStates(repo, { kind: 'audit' });
+    expect(manifestPaths(audit.after)).toEqual(['package.json', 'packages/group/app/package.json']);
+  });
+
+  test('a double star expands to every depth', async () => {
     await write('package.json', manifestJson({}, { workspaces: ['packages/**'] }));
     await write('packages/a/package.json', JSON.stringify({ name: 'a' }));
     await write('packages/deep/nested/package.json', JSON.stringify({ name: 'nested' }));
 
     const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
 
-    expect(manifestPaths(after)).toEqual(['package.json', 'packages/a/package.json']);
+    expect(manifestPaths(after)).toEqual([
+      'package.json',
+      'packages/a/package.json',
+      'packages/deep/nested/package.json',
+    ]);
+    expect(diagnostics.map((d) => d.code)).not.toContain('workspace-glob-unsupported');
+  });
+
+  test('a double star walk ends at a symlink cycle', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['packages/**'] }));
+    await write('packages/a/package.json', JSON.stringify({ name: 'a' }));
+    await symlink('..', path.join(repo, 'packages', 'a', 'loop'));
+
+    const { after } = await loadStates(repo, { kind: 'audit' });
+
+    expect(manifestPaths(after)).toContain('packages/a/package.json');
+  });
+
+  test('a doubled slash in a workspace pattern is normalised', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['packages//app'] }));
+    await write('packages/app/package.json', JSON.stringify({ name: 'app' }));
+
+    const { after } = await loadStates(repo, { kind: 'audit' });
+
+    expect(manifestPaths(after)).toEqual(['package.json', 'packages/app/package.json']);
+  });
+
+  test('a "." segment inside a pattern stays ignored with a note', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['packages/./*'] }));
+    await write('packages/app/package.json', JSON.stringify({ name: 'app' }));
+
+    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
+
+    expect(manifestPaths(after)).toEqual(['package.json', 'packages/app/package.json']);
     expect(diagnostics.map((d) => d.code)).toContain('workspace-glob-unsupported');
+  });
+
+  test('the pattern "." is noted as the repository root, which is scanned anyway', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['.'] }));
+
+    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
+
+    expect(manifestPaths(after)).toEqual(['package.json']);
+    const note = diagnostics.find((d) => d.code === 'workspace-glob-unsupported');
+    expect(note?.message).toContain('npm maps it to the repository root');
+    expect(note?.message).not.toContain('no workspace');
+  });
+
+  test('a pattern with a parent segment that resolves inside the repository is refused for the segment', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['packages/a/../b'] }));
+    await write('packages/b/package.json', JSON.stringify({ name: 'b' }));
+
+    const err = await loadStates(repo, { kind: 'audit' }).then(
+      () => null,
+      (e: unknown) => e as { code?: string; message: string }
+    );
+    expect(err?.code).toBe('workspace-glob-unexpandable');
+    expect(err?.message).toContain('contains a ".." parent segment');
+    expect(err?.message).toContain('without it');
+    expect(err?.message).not.toContain('outside the repository');
+  });
+
+  test('an exclusion this tool cannot apply only ever makes the scan cover more', async () => {
+    await write(
+      'pnpm-workspace.yaml',
+      ['packages:', '  - "packages/*"', '  - "!packages/{a,b}"', ''].join('\n')
+    );
+    await write('package.json', manifestJson({}));
+    await write('packages/a/package.json', JSON.stringify({ name: 'a' }));
+    await write('packages/b/package.json', JSON.stringify({ name: 'b' }));
+    await write('packages/c/package.json', JSON.stringify({ name: 'c' }));
+
+    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
+
+    expect(manifestPaths(after)).toEqual([
+      'package.json',
+      'packages/a/package.json',
+      'packages/b/package.json',
+      'packages/c/package.json',
+    ]);
+    expect(diagnostics.map((d) => d.code)).toContain('workspace-glob-unsupported');
+  });
+
+  test('a pattern using glob syntax this tool cannot expand is could-not-run', async () => {
+    await write('package.json', manifestJson({}, { workspaces: ['packages/{a,b}'] }));
+    await write('packages/a/package.json', JSON.stringify({ name: 'a' }));
+
+    await expect(loadStates(repo, { kind: 'audit' })).rejects.toMatchObject({
+      code: 'workspace-glob-unexpandable',
+    });
   });
 
   test('node_modules is never expanded into a workspace package', async () => {
@@ -654,7 +876,7 @@ describe('symlink containment on the working-tree side', () => {
     expect(diagnostics.map((d) => d.code)).toContain('path-outside-root');
   });
 
-  test('a root manifest that is a symlink out of the root is skipped', async () => {
+  test('a root manifest that is a symlink out of the root is refused, never read', async () => {
     const outside = await makeTempDir('dep-guard-outside-root-');
     await writeFile(
       path.join(outside, 'package.json'),
@@ -663,10 +885,7 @@ describe('symlink containment on the working-tree side', () => {
     );
     await symlink(path.join(outside, 'package.json'), path.join(repo, 'package.json'), 'file');
 
-    const { after, diagnostics } = await loadStates(repo, { kind: 'audit' });
-
-    expect(after.manifests).toEqual([]);
-    expect(diagnostics.map((d) => d.code)).toContain('path-outside-root');
+    await expect(loadStates(repo, { kind: 'audit' })).rejects.toMatchObject({ code: 'symlinked-input' });
   });
 
   test('a workspace directory symlinked inside the root is still discovered', async () => {
@@ -859,8 +1078,8 @@ describe('the scanned path itself', () => {
 
     const notice = diagnostics.find((d) => d.code === 'audit-anchor-differs');
     // Both paths in the message have to be resolved ones. Quoting the raw
-    // argument next to a resolved anchor makes /var/... and /private/var/...
-    // read as two unrelated directories.
+    // argument next to a resolved anchor makes a path under /var and one
+    // under /private/var read as two unrelated directories.
     expect(notice?.message).toContain(await realpath(named));
     expect(notice?.message).toContain(await realpath(repo));
   });
@@ -886,20 +1105,20 @@ describe('the scanned path itself', () => {
     expect(diagnostics).toEqual([]);
   });
 
-  test('every mode anchors manifest paths to the same repository root', async () => {
+  test('every mode anchors manifest paths to the repository root and honours the named directory', async () => {
     // manifestPath feeds finding fingerprints, so the same file has to
-    // carry the same path whichever mode and whichever working directory
-    // produced it -- otherwise a stored baseline stops matching.
+    // carry the same path whichever mode produced it. The named directory
+    // is what is scanned: the root manifest is outside packages/a.
     await write('package.json', manifestJson({ 'left-pad': '1.0.0' }));
-    await write('packages/a/keep.txt', 'a subdirectory to scan from\n');
+    await write('packages/a/package.json', JSON.stringify({ name: 'a', version: '1.0.0' }));
     await commitAll('first');
     const subdirectory = path.join(repo, 'packages', 'a');
 
     const staged = await loadStates(subdirectory, { kind: 'staged' });
     const audited = await loadStates(subdirectory, { kind: 'audit' });
 
-    expect(manifestPaths(staged.after)).toEqual(['package.json']);
-    expect(manifestPaths(audited.after)).toEqual(['package.json']);
+    expect(manifestPaths(staged.after)).toEqual(['packages/a/package.json']);
+    expect(manifestPaths(audited.after)).toEqual(['packages/a/package.json']);
   });
 });
 

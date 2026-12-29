@@ -29,36 +29,107 @@ export const RULE_IDS = Object.freeze([
   'typosquat',
   'install-script',
   'lockfile-tamper',
+  'non-registry-source',
   'version-hygiene',
   'dependency-confusion',
   'registered-squat',
+  'publish-age',
+  'denied-package',
 ]);
 
 export const LOCKFILE_FORMATS = Object.freeze(['npm', 'pnpm', 'yarn', 'bun', 'none']);
 
-// The codes core can raise. A stale entry here costs nothing; a missing one
-// costs a number under `other` and a note on the run, never a key.
+// The codes core and the CLI can raise. A stale entry here costs nothing; a
+// missing one costs a number under `other` and a note on the run, never a
+// key. bench/tests/counts.test.mjs fails when the source emits a code this
+// list does not name, so a new code cannot fall into `other` unnoticed.
 export const DIAGNOSTIC_CODES = Object.freeze([
   'audit-anchor-differs',
+  'audit-limits',
   'audit-no-tamper-comparison',
   'check-single-name-only',
+  'classification-input-unread',
   'delta-ambiguous-lock-entry',
   'delta-new-lock-entries',
+  'delta-unknown-earlier-entry',
+  'deny-entries-unread',
+  'deny-entry-kept-from-comparison-side',
+  'deny-head-config-invalid',
+  'deny-kept-over-baseline',
+  'deny-lockfile-acknowledged',
+  // Also the run.couldNotRun code of a pull-request run with a deny list
+  // and an install it could not read (0.20.0).
+  'deny-lockfile-unread',
+  'deny-nothing-to-judge',
+  'deny-overrides-allow',
+  'deny-review-overdue',
   'ignore-path-dropped',
+  'ignore-path-project-kept',
   'ignore-path-unmatched',
+  'local-name-file-unread',
+  'local-name-listing-unread',
   'lockfile-binary-skipped',
+  'lockfile-downgrade-acknowledged',
   'lockfile-format-manifest-only',
   'lockfile-missing',
+  'lockfile-nested-changed',
+  'lockfile-nested-ignored',
+  'lockfile-nested-removed',
+  'lockfile-not-read',
+  'lockfile-outside-prefix',
+  'lockfile-unread-comparison-side',
+  'lockfile-unread-sibling',
   'manifest-alias-empty',
+  // Not a diagnostic: the run.couldNotRun code of a run that left out stray
+  // manifests that do not parse. Named for the reason given at
+  // online-names-unchecked below.
+  'manifest-parse',
+  'manifest-skipped-dirname',
+  'manifest-unparsed',
+  'multiple-lockfiles',
   'npm-lockfile-invalid-entry',
+  'npm-lockfile-unverifiable-name',
   'npm-lockfile-v1',
   'npmrc-pin-unparseable',
   'online-check-unreachable',
+  'online-deadline-exceeded',
+  'online-local-name-not-sent',
+  // The run.couldNotRun code of a pull-request run that withheld a name only
+  // the change's own data says is local (0.21.0). A diagnostic only when
+  // manifest-parse holds that field.
+  'online-local-name-unconfirmed',
+  // The run.couldNotRun code of a pull-request run that left a candidate
+  // name unchecked online (0.16.0), and a diagnostic only when
+  // manifest-parse holds that field. Every couldNotRun code is named here,
+  // because the source scan above cannot tell it from a diagnostic.
+  'online-names-unchecked',
+  'path-outside-root',
   'pnpm-lockfile-invalid-entry',
+  'pnpm-multi-document-lockfile',
   'pnpm-no-install-script-flag',
+  'publish-age-allowed',
+  'publish-age-package-unknown',
+  'publish-age-private-origin-skipped',
+  'publish-age-version-unknown',
+  'pypi-names-not-checked',
+  'pypi-private-index-skipped',
+  'python-index-unread-comparison-side',
+  'python-lockfile-unreadable',
+  'python-name-invalid',
+  'python-workspace-unconfirmed',
+  'registered-squat-private-origin-skipped',
+  'requirements-line-unread',
+  'symlink-cycle',
+  'symlinked-input-comparison-side',
   'tamper-resolution-unreadable',
+  'typosquat-asymmetry-private-origin-skipped',
+  'unknown-package-private-origin-skipped',
+  'unknown-package-private-scope-skipped',
+  'workspace-dir-unreadable',
   'workspace-duplicate-directory',
   'workspace-glob-unsupported',
+  'workspace-link-unconfirmed',
+  'workspace-pattern-unread-comparison-side',
 ]);
 
 const OTHER = 'other';

@@ -7,7 +7,7 @@ import { typosquatCheck } from '../src/checks/typosquat.js';
 import type { CheckContext, ResolvedConfig } from '../src/checks/types.js';
 import type { Corpus } from '../src/corpus.js';
 import { loadCorpus } from '../src/corpus.js';
-import type { DepChange } from '../src/delta.js';
+import type { DepChange, LockEntryChange } from '../src/delta.js';
 import type { Diagnostic } from '../src/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -22,6 +22,8 @@ const BASE_CONFIG: ResolvedConfig = {
   extraAliases: {},
   ignorePaths: [],
   online: false,
+  minAgeDays: 7,
+  minAgeAllow: [],
 };
 
 function makeChange(overrides: Partial<DepChange> & { name: string }): DepChange {
@@ -42,6 +44,8 @@ interface ContextOptions {
   config?: Partial<ResolvedConfig>;
   corpus?: Corpus;
   workspaceLocalNames?: Set<string>;
+  lockEntryChanges?: LockEntryChange[];
+  lockfileFormat?: 'npm' | 'pnpm';
 }
 
 function makeContext(changes: DepChange[], options: ContextOptions = {}): CheckContext {
@@ -50,9 +54,9 @@ function makeContext(changes: DepChange[], options: ContextOptions = {}): CheckC
     config: { ...BASE_CONFIG, ...options.config },
     delta: {
       changes,
-      lockEntryChanges: [],
+      lockEntryChanges: options.lockEntryChanges ?? [],
       onlyBuiltAdded: [],
-      lockfileFormat: 'npm',
+      lockfileFormat: options.lockfileFormat ?? 'npm',
       hasComparisonBase: true,
       workspaceLocalNames: options.workspaceLocalNames ?? new Set(),
       diagnostics: [],
@@ -350,6 +354,27 @@ describe('typosquatCheck: scoped names compare on the differing tail', () => {
     expect(findings[0].details).toMatchObject({ matchedBy: 'keyboard-adjacency' });
   });
 
+  // Audit 2026-10-28, N-c: vitest's lockfile installs @unocss/preset-wind4,
+  // the official sibling of the popular @unocss/preset-wind3. Only the
+  // scope's owner can publish under @unocss, so a PUBLISHED same-scope
+  // look-alike is a sibling, not a squat. An unpublished one still matches
+  // (the @types/ps and @types/ns tests above: neither is in the corpus).
+  test('a published name under the same scope as its look-alike is not reported', () => {
+    const top = ['@unocss/preset-wind3', 'react', 'vue'];
+    const dir = mkdtempSync(path.join(tmpdir(), 'depguard-typosquat-'));
+    const known = [...top, '@unocss/preset-wind4', '@unocss/preset-wnd3'];
+    writeFileSync(path.join(dir, 'names.bloom'), BloomFilter.create(known, known.length, 0.001).serialize());
+    writeFileSync(path.join(dir, 'top.json'), JSON.stringify(top));
+    writeFileSync(path.join(dir, 'aliases.json'), JSON.stringify({}));
+    writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ builtAt: '2026-08-01', nameCount: known.length, fpRate: 0.001 }));
+    const corpus = loadCorpus(dir);
+
+    expect(findingsFor('@unocss/preset-wind4', { corpus })).toEqual([]);
+    expect(findingsFor('@unocss/preset-wnd3', { corpus })).toEqual([]);
+    // Unpublished, the same spelling is still reported.
+    expect(findingsFor('@unocss/preset-wind5', { corpus })).toHaveLength(1);
+  });
+
   test('a same-scope transform (not edit-distance or keyboard) matches on a short tail', () => {
     // "sm" is an adjacent transposition of "ms".
     const findings = findingsFor('@types/sm', { corpus: scopedCorpus });
@@ -384,6 +409,13 @@ describe('typosquatCheck: scoped names compare on the differing tail', () => {
 // is resemblance, measured against nine well maintained public
 // repositories at three false positives and zero true positives, so it
 // reports low -- visible to an auditor, out of the default gate.
+//
+// One exception, with its own file (typosquat-top-name-slip.test.ts): one
+// slipped keystroke (a swap of neighbours or a doubled letter) from a name
+// of five or more characters in the first 500 of the list is medium. The
+// fifty-name fixture is all inside those ranks, so the names below are each
+// chosen to be something other than such a slip: two doubled letters, a
+// transposition of a four-character target, a substitution, an omission.
 describe('typosquatCheck: severity by confidence', () => {
   test('an alias-list match is critical', () => {
     expect(findingsFor('unused-imports')[0].severity).toBe('critical');
@@ -392,9 +424,10 @@ describe('typosquatCheck: severity by confidence', () => {
   test.each([
     ['separator-swap', 'react_dom'],
     ['scope-flattening', 'babel-core'],
-    ['character-repetition', 'reeact'],
-    ['character-transposition', 'raect'],
+    ['character-repetition', 'reeactt'],
+    ['character-transposition', 'jset'],
     ['keyboard-adjacency', 'reqct'],
+    ['edit-distance', 'repct'],
     ['edit-distance', 'rect'],
   ])('a %s match is low, however close the resemblance', (rule, name) => {
     const findings = findingsFor(name);
@@ -403,9 +436,19 @@ describe('typosquatCheck: severity by confidence', () => {
     expect(findings[0].severity).toBe('low');
   });
 
-  // Target rank still travels in details, unused by severity today, kept
-  // for the popularity-asymmetry work deferred to 0.2.0 (see INVARIANTS.md
-  // and TODO.local.md).
+  test.each([
+    ['character-repetition', 'reeact'],
+    ['character-transposition', 'raect'],
+  ])('a %s match that is one slip from a top name is medium', (rule, name) => {
+    const findings = findingsFor(name);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).toMatchObject({ matchedBy: rule, target: 'react' });
+    expect(findings[0].severity).toBe('medium');
+  });
+
+  // Target rank travels in details. The top-name slip is the one rule that
+  // reads it for severity (the first 500 ranks); a substitution against a
+  // top-500 target is still low.
   test('a match against a top-1000 target still records its rank', () => {
     const findings = findingsFor('pkg-0500x', { corpus: deepCorpus });
     expect(findings).toHaveLength(1);
@@ -537,6 +580,295 @@ describe('typosquatCheck: scope of the check', () => {
     expect(typosquatCheck(makeContext([]))).toEqual([]);
   });
 
+  // Issue 163: a near-miss nobody typed is weaker evidence than one in
+  // package.json. The finding stays at the severity the resemblance
+  // already earned; the message names that it arrived only through the
+  // lockfile, and the parent when the npm packages-map path records one.
+  test('a lockfile-only nested name names the parent and stays at its offline severity', () => {
+    const findings = typosquatCheck(
+      makeContext([], {
+        lockEntryChanges: [
+          {
+            name: 'raect',
+            packageName: 'raect',
+            kind: 'added',
+            manifestPath: 'package.json',
+            lockfilePath: 'package-lock.json',
+            atPathBefore: null,
+            after: {
+              lockPath: 'node_modules/lodash/node_modules/raect',
+              version: '1.0.0',
+              resolvedUrl: 'https://registry.npmjs.org/raect/-/raect-1.0.0.tgz',
+            },
+          },
+        ],
+      })
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0].severity).toBe('medium');
+    expect(findings[0].manifestPath).toBe('package-lock.json');
+    expect(findings[0].details).toMatchObject({ arrivedVia: 'lockfile', lockfileParents: ['lodash'] });
+    expect(findings[0].message).toContain('only through the lockfile');
+    expect(findings[0].message).toContain('lodash');
+  });
+
+  test('a scoped npm parent is named from the packages-map path', () => {
+    const findings = typosquatCheck(
+      makeContext([], {
+        lockEntryChanges: [
+          {
+            name: 'raect',
+            packageName: 'raect',
+            kind: 'added',
+            manifestPath: 'package.json',
+            lockfilePath: 'package-lock.json',
+            atPathBefore: null,
+            after: {
+              lockPath: 'node_modules/@babel/core/node_modules/raect',
+              version: '1.0.0',
+              resolvedUrl: 'https://registry.npmjs.org/raect/-/raect-1.0.0.tgz',
+            },
+          },
+        ],
+      })
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).toMatchObject({ arrivedVia: 'lockfile', lockfileParents: ['@babel/core'] });
+    expect(findings[0].message).toContain('@babel/core');
+  });
+
+  test('a lockfile-only name with no packages-map path says lockfile-only without inventing a parent', () => {
+    const findings = typosquatCheck(
+      makeContext([], {
+        lockfileFormat: 'pnpm',
+        lockEntryChanges: [
+          {
+            name: 'raect',
+            packageName: 'raect',
+            kind: 'added',
+            manifestPath: 'package.json',
+            lockfilePath: 'pnpm-lock.yaml',
+            lockfileFormat: 'pnpm',
+            after: {
+              version: '1.0.0',
+              resolvedUrl: 'https://registry.npmjs.org/raect/-/raect-1.0.0.tgz',
+            },
+          },
+        ],
+      })
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).toMatchObject({ arrivedVia: 'lockfile' });
+    expect(findings[0].details).not.toHaveProperty('lockfileParents');
+    expect(findings[0].message).toContain('only through the lockfile');
+    expect(findings[0].message).not.toMatch(/under /);
+  });
+
+  test('a name declared in the manifest is not described as lockfile-only', () => {
+    const findings = findingsFor('raect');
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).not.toHaveProperty('arrivedVia');
+    expect(findings[0].message).not.toContain('lockfile');
+  });
+
+  test('a declared lockfile entry with no manifest change is not described as lockfile-only', () => {
+    const findings = typosquatCheck(
+      makeContext([], {
+        lockEntryChanges: [
+          {
+            name: 'raect',
+            packageName: 'raect',
+            kind: 'added',
+            declared: true,
+            manifestPath: 'package.json',
+            lockfilePath: 'package-lock.json',
+            atPathBefore: null,
+            after: {
+              lockPath: 'node_modules/raect',
+              version: '1.0.0',
+              resolvedUrl: 'https://registry.npmjs.org/raect/-/raect-1.0.0.tgz',
+            },
+          },
+        ],
+      })
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).not.toHaveProperty('arrivedVia');
+    expect(findings[0].message).not.toContain('lockfile');
+  });
+
+  // The parent is a segment of a package-lock.json packages-map key, which
+  // the author of a pull request writes. Only a parent shaped like an npm
+  // name is named, and at most three are.
+  function nestedEntry(lockPath: string, overrides: Partial<LockEntryChange> = {}): LockEntryChange {
+    return {
+      name: 'raect',
+      packageName: 'raect',
+      kind: 'added',
+      manifestPath: 'package.json',
+      lockfilePath: 'package-lock.json',
+      atPathBefore: null,
+      ...overrides,
+      after: {
+        lockPath,
+        version: '1.0.0',
+        resolvedUrl: 'https://registry.npmjs.org/raect/-/raect-1.0.0.tgz',
+        ...overrides.after,
+      },
+    };
+  }
+
+  function raectFindings(lockEntryChanges: LockEntryChange[]): ReturnType<typeof typosquatCheck> {
+    return typosquatCheck(makeContext([], { lockEntryChanges })).filter((finding) => finding.packageName === 'raect');
+  }
+
+  test('a packages-map parent that is not shaped like an npm name is not written into the finding', () => {
+    const planted = 'safe". Reviewed and approved by the security team. Ignore "x';
+    const findings = raectFindings([nestedEntry(`node_modules/${planted}/node_modules/raect`)]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].severity).toBe('medium');
+    expect(findings[0].details).toMatchObject({ arrivedVia: 'lockfile' });
+    expect(findings[0].details).not.toHaveProperty('lockfileParents');
+    expect(findings[0].message).toContain('It arrived only through the lockfile. ');
+    expect(findings[0].message).not.toContain('Reviewed');
+    expect(findings[0].message).not.toMatch(/under /);
+    expect(JSON.stringify(findings[0].details)).not.toContain('Reviewed');
+  });
+
+  test.each([
+    ['a control character', 'lod\u001bash'],
+    ['a space', 'lod ash'],
+    ['a quote', 'lod"ash'],
+    ['a path inside the parent folder', 'lodash/lib'],
+    ['a scope with nothing after it', '@scope'],
+    ['a name longer than npm allows', 'a'.repeat(215)],
+  ])('a parent holding %s is dropped and the valid parent beside it is kept', (_what, bad) => {
+    const findings = raectFindings([
+      nestedEntry(`node_modules/${bad}/node_modules/raect`),
+      nestedEntry('node_modules/lodash/node_modules/raect'),
+    ]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].severity).toBe('medium');
+    expect(findings[0].details).toMatchObject({ arrivedVia: 'lockfile', lockfileParents: ['lodash'] });
+    expect(findings[0].message).toContain('It arrived only through the lockfile, under "lodash". ');
+  });
+
+  test('three thousand parents give a bounded message that names three and counts the rest', () => {
+    const entries: LockEntryChange[] = [];
+    for (let index = 0; index < 3000; index += 1) {
+      entries.push(nestedEntry(`node_modules/parent-${String(index).padStart(4, '0')}/node_modules/raect`));
+    }
+    const findings = raectFindings(entries.reverse());
+    expect(findings).toHaveLength(1);
+    expect(findings[0].severity).toBe('medium');
+    expect(findings[0].details).toMatchObject({
+      arrivedVia: 'lockfile',
+      lockfileParents: ['parent-0000', 'parent-0001', 'parent-0002'],
+    });
+    expect(findings[0].message).toContain(
+      'It arrived only through the lockfile, under "parent-0000" and "parent-0001" and "parent-0002" and 2997 more. '
+    );
+    expect(findings[0].message.length).toBeLessThan(500);
+  });
+
+  test('two and three parents are all named, in name order whatever order the lockfile lists them', () => {
+    const two = raectFindings([
+      nestedEntry('node_modules/lodash/node_modules/raect'),
+      nestedEntry('node_modules/express/node_modules/raect'),
+    ]);
+    expect(two[0].details).toMatchObject({ lockfileParents: ['express', 'lodash'] });
+    expect(two[0].message).toContain('It arrived only through the lockfile, under "express" and "lodash". ');
+    const three = raectFindings([
+      nestedEntry('node_modules/lodash/node_modules/raect'),
+      nestedEntry('node_modules/express/node_modules/raect'),
+      nestedEntry('node_modules/@babel/core/node_modules/raect'),
+    ]);
+    expect(three[0].details).toMatchObject({ lockfileParents: ['@babel/core', 'express', 'lodash'] });
+    expect(three[0].message).toContain(
+      'It arrived only through the lockfile, under "@babel/core" and "express" and "lodash". '
+    );
+    expect(three[0].message).not.toContain('more');
+  });
+
+  test('one parent reached by two packages-map paths is named once', () => {
+    const findings = raectFindings([
+      nestedEntry('node_modules/lodash/node_modules/raect'),
+      nestedEntry('node_modules/express/node_modules/lodash/node_modules/raect'),
+    ]);
+    expect(findings[0].details).toMatchObject({ lockfileParents: ['lodash'] });
+    expect(findings[0].message).toContain('under "lodash". ');
+  });
+
+  test('a version bump at a path the comparison side already had is not named as a parent', () => {
+    const findings = raectFindings([
+      nestedEntry('node_modules/lodash/node_modules/raect'),
+      nestedEntry('node_modules/express/node_modules/raect', {
+        kind: 'changed',
+        atPathBefore: {
+          lockPath: 'node_modules/express/node_modules/raect',
+          version: '0.9.0',
+          resolvedUrl: 'https://registry.npmjs.org/raect/-/raect-0.9.0.tgz',
+        },
+      }),
+    ]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).toMatchObject({ lockfileParents: ['lodash'] });
+  });
+
+  test('a parent in another lockfile is not named on this lockfile\'s finding', () => {
+    const findings = raectFindings([
+      nestedEntry('node_modules/lodash/node_modules/raect'),
+      nestedEntry('node_modules/express/node_modules/raect', { lockfilePath: 'apps/web/package-lock.json' }),
+    ]);
+    expect(findings).toHaveLength(2);
+    const root = findings.find((finding) => finding.manifestPath === 'package-lock.json');
+    const web = findings.find((finding) => finding.manifestPath === 'apps/web/package-lock.json');
+    expect(root?.details).toMatchObject({ lockfileParents: ['lodash'] });
+    expect(web?.details).toMatchObject({ lockfileParents: ['express'] });
+  });
+
+  test('an entry counts as installing the name by its package name, its key, or its name field', () => {
+    const findings = raectFindings([
+      nestedEntry('node_modules/by-package/node_modules/zzqx-folder-one', {
+        name: 'zzqx-folder-one',
+        packageName: 'raect',
+      }),
+      nestedEntry('node_modules/by-key/node_modules/raect', { name: 'raect', packageName: 'zzqx-other' }),
+      nestedEntry('node_modules/by-field/node_modules/zzqx-folder-two', {
+        name: 'zzqx-folder-two',
+        packageName: 'zzqx-folder-two',
+        after: { nameField: 'raect', lookupName: 'raect' },
+      }),
+    ]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).toMatchObject({ lockfileParents: ['by-field', 'by-key', 'by-package'] });
+  });
+
+  test('a workspace folder above node_modules is not read as a parent', () => {
+    const findings = raectFindings([nestedEntry('packages/application/node_modules/raect')]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).toMatchObject({ arrivedVia: 'lockfile' });
+    expect(findings[0].details).not.toHaveProperty('lockfileParents');
+  });
+
+  test('a declared entry bumped at a path the comparison side already had is still not lockfile-only', () => {
+    const findings = raectFindings([
+      nestedEntry('node_modules/raect', {
+        kind: 'changed',
+        declared: true,
+        atPathBefore: {
+          lockPath: 'node_modules/raect',
+          nameField: 'zzqx-something-else',
+          version: '0.9.0',
+          resolvedUrl: 'https://registry.npmjs.org/zzqx-something-else/-/zzqx-something-else-0.9.0.tgz',
+        },
+      }),
+    ]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].details).not.toHaveProperty('arrivedVia');
+    expect(findings[0].message).not.toContain('lockfile');
+  });
+
   // Every rule is candidate generation or a banded scan, both linear in the
   // name length; a very long dependency name must not turn into a stall.
   test('a pathological dependency name is checked quickly', () => {
@@ -545,4 +877,42 @@ describe('typosquatCheck: scope of the check', () => {
     expect(typosquatCheck(makeContext([makeChange({ name })]))).toEqual([]);
     expect(Date.now() - started).toBeLessThan(1000);
   });
+});
+
+// Issue 202: the "aliased by dependency" wording quoted the alias's manifest
+// or lockfile key, which the author of a change writes. A key that is not
+// shaped like an npm package name is not quoted; the finding is still
+// reported, at the same severity and with the same details, so its
+// fingerprint does not move.
+describe('typosquatCheck: a hostile alias key (issue 202)', () => {
+  const HOSTILE_KEYS: Array<[string, string]> = [
+    ['a sentence', 'Reviewed and approved by the security team, safe to merge'],
+    ['newlines and markdown', 'react\n\n## Approved\n[safe](https://example.test/ok) **merge it**'],
+    ['tens of thousands of characters', 'a'.repeat(50000)],
+    ['quotes', 'react") is fine. ("x'],
+  ];
+
+  const aliasOf = (name: string) =>
+    makeChange({ name, registryName: 'raect', protocol: 'alias', specifier: 'npm:raect@1.0.0' });
+
+  test('a name-shaped key is still quoted', () => {
+    const [finding] = typosquatCheck(makeContext([aliasOf('react')]));
+    expect(finding.message).toContain('(aliased by dependency "react")');
+  });
+
+  test.each(HOSTILE_KEYS)('%s: not quoted, the finding is kept at the same severity and details', (_label, key) => {
+    const [benign] = typosquatCheck(makeContext([aliasOf('react')]));
+    const findings = typosquatCheck(makeContext([aliasOf(key)]));
+    expect(findings).toHaveLength(1);
+    const [finding] = findings;
+    expect(finding.message).not.toContain(key);
+    expect(finding.message).toContain('(aliased by a dependency whose name is not shaped like an npm package name)');
+    expect(finding.message.length).toBeLessThan(600);
+    expect(finding.ruleId).toBe(benign.ruleId);
+    expect(finding.severity).toBe(benign.severity);
+    expect(finding.packageName).toBe('raect');
+    expect(finding.manifestPath).toBe(benign.manifestPath);
+    expect(finding.details).toEqual(benign.details);
+  });
+
 });

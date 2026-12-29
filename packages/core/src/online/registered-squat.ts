@@ -19,10 +19,14 @@
 import type { CheckContext } from '../checks/types.js';
 import { newRegistryNames } from '../checks/candidates.js';
 import { isInternalName } from '../checks/allow.js';
+import { boundedNpmErrorText, quotedNpmName } from '../quoting.js';
 import type { DownloadCountsResult } from './registry-client.js';
 import type { Diagnostic, Finding } from '../types.js';
 import type { OnlineDeadline } from './deadline.js';
 import { ONLINE_DEADLINE_CODE, deadlineDiagnosticMessage } from './deadline.js';
+import { npmLinkConfirmed, npmLocalReason, withholdLocalName } from './local-names.js';
+import { isNonPublicName } from './registry-scope.js';
+import { unreachable, type UncheckedSink } from './unchecked.js';
 
 export const REGISTERED_SQUAT_DOWNLOAD_FLOOR = 50;
 export const REGISTERED_SQUAT_MAX_AGE_DAYS = 30;
@@ -45,8 +49,15 @@ export async function findRegisteredSquats(
   deps: RegisteredSquatDeps,
   diagnostics: Diagnostic[],
   deadline: OnlineDeadline,
-  now: () => number = Date.now
+  now: () => number = Date.now,
+  unchecked: UncheckedSink = () => {}
 ): Promise<Omit<Finding, 'fingerprint'>[]> {
+  const notChecked = (name: string, reason: 'budget' | 'unreachable', err?: unknown): void =>
+    unchecked(
+      reason === 'budget'
+        ? { name, ecosystem: 'npm', step: 'registered-squat', reason }
+        : unreachable(name, 'npm', 'registered-squat', err)
+    );
   // Internal names are filtered before anything is fetched, and the
   // filtering is what matters rather than the finding it would have
   // produced. An internal package is absent from the public registry by
@@ -64,15 +75,58 @@ export async function findRegisteredSquats(
   // a public service just to score a heuristic. That is why the filter is
   // here, ahead of the fetch, rather than a severity adjustment applied to
   // the finding afterwards.
-  const candidates = newRegistryNames(ctx).filter(
-    ({ registryName }) =>
-      !isInternalName(registryName, ctx.config.internalScopes, ctx.config.internalPrefixes)
-  );
+  //
+  // internalScopes/internalPrefixes is not the only source of truth about
+  // which names are private, though (issue #70): a scope pinned to a
+  // non-public registry in the project's own .npmrc, or a private project
+  // default registry, is the same fact stated a different way, and
+  // online/publish-age.ts already honoured it before this check did.
+  // registry-scope.ts's isNonPublicName is the shared decision. Unlike the
+  // internalScopes filter above -- which candidates.ts's newRegistryNames
+  // never surfaces an internal name past in the first place -- this path is
+  // genuinely reachable, so a skip here is a visible diagnostic naming the
+  // package rather than a silent drop.
+  // A name only a wholly new lockfile records (or any lockfile-only name on
+  // a run with no comparison base) is judged by the offline name checks and
+  // not sent here: a fresh lockfile adds hundreds of transitive names, and
+  // putting them all on the wire would spend the online budget, which on a
+  // pull-request run turns into online-names-unchecked. A lockfile-only
+  // name a change adds to an existing lockfile is sent (NewName.freshLockfile).
+  const candidates = newRegistryNames(ctx).filter(({ change, registryName, freshLockfile, source }) => {
+    if (freshLockfile === true) {
+      return false;
+    }
+    if (isInternalName(registryName, ctx.config.internalScopes, ctx.config.internalPrefixes)) {
+      return false;
+    }
+    if (isNonPublicName(ctx, registryName)) {
+      diagnostics.push({
+        code: 'registered-squat-private-origin-skipped',
+        message:
+          `registered-squat: ${quotedNpmName(ctx.delta, registryName)} is declared private by the project's .npmrc ` +
+          '(its scope is pinned to another registry, or the default registry is private), so it ' +
+          'was not sent to the registry for a registered-squat check',
+      });
+      return false;
+    }
+    // Never sent, and unchecked rather than cleared (online/local-names.ts).
+    const local = npmLocalReason(ctx, registryName);
+    if (local !== null) {
+      withholdLocalName(ctx, registryName, 'npm', 'registered-squat', local, diagnostics, unchecked, {
+        npmLink: source !== 'lockfile' && npmLinkConfirmed(ctx, change.manifestPath, registryName),
+      });
+      return false;
+    }
+    return true;
+  });
   if (candidates.length === 0) {
     return [];
   }
 
   if (deadline.expired()) {
+    for (const { registryName } of candidates) {
+      notChecked(registryName, 'budget');
+    }
     diagnostics.push({
       code: ONLINE_DEADLINE_CODE,
       message: deadlineDiagnosticMessage('registered-squat', candidates.length, deadline),
@@ -84,11 +138,14 @@ export async function findRegisteredSquats(
   try {
     downloadsResult = await deps.fetchWeeklyDownloads(candidates.map((c) => c.registryName));
   } catch (err) {
+    for (const { registryName } of candidates) {
+      notChecked(registryName, 'unreachable', err);
+    }
     diagnostics.push({
       code: 'online-check-unreachable',
       message:
         `registered-squat: could not reach the npm downloads API ` +
-        `(${(err as Error).message}); ${candidates.length} dependency(ies) were not checked`,
+        `(${boundedNpmErrorText(ctx.delta, (err as Error).message, candidates.map((c) => c.registryName))}); ${candidates.length} dependency(ies) were not checked`,
     });
     return [];
   }
@@ -129,6 +186,7 @@ export async function findRegisteredSquats(
     } else if (downloadsResult.noRecord.has(registryName)) {
       downloads = 0;
     } else {
+      notChecked(registryName, 'unreachable');
       continue;
     }
     if (downloads >= REGISTERED_SQUAT_DOWNLOAD_FLOOR) {
@@ -144,6 +202,7 @@ export async function findRegisteredSquats(
     // away.
     if (deadline.expired()) {
       skippedByDeadline += 1;
+      notChecked(registryName, 'budget');
       continue;
     }
 
@@ -151,9 +210,12 @@ export async function findRegisteredSquats(
     try {
       packument = await deps.fetchPackument(registryName);
     } catch (err) {
+      notChecked(registryName, 'unreachable', err);
       diagnostics.push({
         code: 'online-check-unreachable',
-        message: `registered-squat: could not reach the npm registry for "${registryName}" (${(err as Error).message})`,
+        message:
+          `registered-squat: could not reach the npm registry for ${quotedNpmName(ctx.delta, registryName)} ` +
+          `(${boundedNpmErrorText(ctx.delta, (err as Error).message, [registryName])})`,
       });
       continue;
     }
@@ -171,7 +233,7 @@ export async function findRegisteredSquats(
       severity: 'medium',
       packageName: registryName,
       message:
-        `"${registryName}" was published to npm ${Math.floor(days)} day(s) ago and has ` +
+        `${quotedNpmName(ctx.delta, registryName)} was published to npm ${Math.floor(days)} day(s) ago and has ` +
         `${downloads} download(s) in the last week. A hallucinated or attacker-registered ` +
         'name can pass every offline check once a corpus refresh has absorbed it; confirm ' +
         'this is the package you meant to install.',

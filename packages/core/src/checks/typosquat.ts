@@ -1,8 +1,10 @@
 import type { Corpus } from '../corpus.js';
+import { isNpmPackageNameShape } from '../config.js';
 import { bandedDistance } from '../levenshtein.js';
+import { quotedNpmName } from '../quoting.js';
 import type { Finding, Severity } from '../types.js';
 import { allowClears } from './allow.js';
-import { newRegistryNames } from './candidates.js';
+import { aliasedByClause, newRegistryNames } from './candidates.js';
 import type { Check, CheckContext } from './types.js';
 
 // Typosquat detection against the shipped popularity list.
@@ -16,19 +18,111 @@ import type { Check, CheckContext } from './types.js';
 //   2. membership in the popularity list itself -- a package that IS
 //      popular is never a squat of another popular package, which is what
 //      keeps 'vuex' from being reported as 'vue';
-//   3. transform rules, which have better precision than distance:
+//   3. the top-name slip: one slipped keystroke away from a name near the
+//      top of the list ('loadsh' for 'lodash'). The one resemblance that
+//      reports medium; see slipMatch;
+//   4. transform rules, which have better precision than distance:
 //      separator swap, scope flattening, repeated character, adjacent
 //      transposition, neighbouring key;
-//   4. banded edit distance, tight for short names where one edit is a
+//   5. banded edit distance, tight for short names where one edit is a
 //      large fraction of the name.
 //
-// Rules 3 and 4 differ in how they search. A transform generates the few
+// Rules 4 and 5 differ in how they search. A transform generates the few
 // candidate strings it implies and looks each up by rank, which is O(name
 // length); distance has to walk the popularity list, which is why the
 // Corpus exposes it. Everything is loop-based with no regular expressions:
 // package names are attacker-controlled.
 
 const SHORT_NAME_MAX_LENGTH = 6;
+
+// A resemblance rule (every rule below the alias list, here and in the
+// Python check) needs a target of at least this many characters. One edit
+// is no evidence of anything when the whole name is two characters ("cn"
+// against "co"), so such a target is noise, not a resemblance. The alias
+// list is curated, not guessed, and is exempt.
+// The length is that of the whole target name, scope included: a scoped
+// target such as "@types/ms" clears the floor, and its short tail is handled
+// by the same-scope tail comparison below.
+export const MIN_RESEMBLANCE_TARGET_LENGTH = 3;
+
+// The top-name slip (issue 176). Every resemblance below the alias list
+// reports low, out of the default gate, because resemblance alone cannot
+// tell a sibling from a squat. That left the textbook case passing: "loadsh"
+// for "lodash" was low. One narrow class is raised to medium, which the
+// default failOn blocks: a new name that is exactly one slipped keystroke
+// from a name near the top of the popularity list. A slip is one of
+//
+//   - two adjacent characters swapped          ("loadsh"  for "lodash")
+//   - one letter typed twice                   ("lodassh" for "lodash")
+//
+// and nothing else: a letter left out ("lodas"), a substituted letter, an
+// inserted different letter ("preact" beside "react") and anything two edits
+// away stay low, reported by the older rules exactly as they were.
+//
+// Why a missing letter is not raised, though a hand does that too: a name
+// one letter short of a popular one is very often a real package of its
+// own. A registry sweep of every generated slip of the top 500 names found
+// 266 registered packages off the popularity list, 27 of them with two
+// thousand or more downloads a week, nearly all of them omissions
+// ("inherit" beside "inherits", "schedule" beside "scheduler", "accept"
+// beside "accepts"). Blocking those is a false block, so omission waits
+// until a list refresh can exempt them.
+//
+// A swap is a swap whatever the two characters are: a letter traded with
+// the hyphen, digit or scope slash beside it ("reac-tdom", "pars5e",
+// "@babelc/ore") is the same keystroke slip and is raised. No listed name
+// is such a swap of a top-500 name.
+//
+// What bounds it, each measured rather than guessed (docs/INVARIANTS.md,
+// "One slipped keystroke from a top name is medium"):
+//
+//   - The target sits in the first TOP_NAME_SLIP_MAX_RANK names of the
+//     shipped list, which is ordered by measured weekly downloads. The
+//     further down the list, the less a look-alike is worth to an attacker
+//     and the more real packages sit one edit away.
+//   - The target is at least MIN_TOP_NAME_SLIP_TARGET_LENGTH characters,
+//     scope included. Short names are packed: among the listed names
+//     themselves, real packages one slip from a four-character top name are
+//     common ("uid" and "uuid", "opn" and "open", "npm" and "pnpm").
+//   - A doubled character is a letter a-z. A doubled separator or digit
+//     ("is--stream", "json55") is not raised.
+//   - Never under the target's own scope: only the scope's owner can publish
+//     there, so "@types/noed" is not somebody else's squat of "@types/node".
+//     It stays what it was (low when unpublished, nothing when published).
+//   - Never a name that is itself on the popularity list, and never past an
+//     alias or an allow entry: matchName and typosquatCheck apply those
+//     around this rule exactly as around every other. The list exemption is
+//     load-bearing: "ttypescript" is a real, listed package one doubled
+//     letter from "typescript", and is silent only because it is listed.
+export const TOP_NAME_SLIP_MAX_RANK = 500;
+export const MIN_TOP_NAME_SLIP_TARGET_LENGTH = 5;
+
+// The two sentences a low resemblance message carries, npm and Python alike
+// (issue 217): two names look alike, and offline nothing here says whether
+// either is in use. Only the low message has them.
+const RESEMBLANCE_ONLY_SENTENCE = 'This is a resemblance only. ';
+const NO_USAGE_DATA_SENTENCE = 'dep-guard has no usage data for this name offline. ';
+export const RESEMBLANCE_ONLY_NOTE = RESEMBLANCE_ONLY_SENTENCE + NO_USAGE_DATA_SENTENCE;
+
+// How an npm resemblance message ends, for what is known of the name:
+//   'unpriced'      low, with no download count (the offline message);
+//   'priced-low'    left at low beside a download count, so the sentence
+//                   about having no usage data is not said;
+//   'not-only'      medium or higher: more than a resemblance.
+// typosquatCheck writes the ending and online/asymmetry.ts changes it, both
+// from here.
+export type ResemblanceState = 'unpriced' | 'priced-low' | 'not-only';
+const RESEMBLANCE_SENTENCES: Readonly<Record<ResemblanceState, string>> = {
+  unpriced: RESEMBLANCE_ONLY_NOTE,
+  'priced-low': RESEMBLANCE_ONLY_SENTENCE,
+  'not-only': '',
+};
+
+export function resemblanceEnding(state: ResemblanceState): string {
+  return `${RESEMBLANCE_SENTENCES[state]}Confirm the name is the package you meant to install.`;
+}
+
+export type TopNameSlip = 'transposition' | 'duplication';
 
 type MatchRule =
   | 'alias-list'
@@ -44,6 +138,8 @@ interface Match {
   target: string;
   targetRank: number | null;
   distance?: number;
+  // Set only by slipMatch, and the one thing that makes a match medium.
+  slip?: TopNameSlip;
 }
 
 // Derived views of the popularity list, built once per check run.
@@ -93,7 +189,9 @@ function buildKeyboardNeighbours(): Map<string, string[]> {
   return neighbours;
 }
 
-const KEYBOARD_NEIGHBOURS = buildKeyboardNeighbours();
+// Exported for checks/python-typosquat.ts, which applies the same
+// neighbouring-key rule to Python names.
+export const KEYBOARD_NEIGHBOURS = buildKeyboardNeighbours();
 
 // '-' and '_' are the two separators npm names use interchangeably.
 // Written as split/join rather than a replace with a pattern so no regular
@@ -152,6 +250,10 @@ function sameScopeTails(name: string, target: string): { nameTail: string; targe
   return { nameTail: nameScope.tail, targetTail: targetScope.tail };
 }
 
+function belowResemblanceFloor(target: string): boolean {
+  return target.length < MIN_RESEMBLANCE_TARGET_LENGTH;
+}
+
 function buildTopIndex(corpus: Corpus): TopIndex {
   const lengths = new Set<number>();
   const separatorForms = new Map<string, string>();
@@ -177,7 +279,7 @@ function buildTopIndex(corpus: Corpus): TopIndex {
 }
 
 function probe(name: string, candidate: string, rule: MatchRule, corpus: Corpus): Match | null {
-  if (candidate === name) {
+  if (candidate === name || belowResemblanceFloor(candidate)) {
     return null;
   }
   const targetRank = corpus.topRank(candidate);
@@ -185,6 +287,81 @@ function probe(name: string, candidate: string, rule: MatchRule, corpus: Corpus)
     return null;
   }
   return { rule, target: candidate, targetRank };
+}
+
+function isLowercaseLetter(unit: number): boolean {
+  return unit >= 97 && unit <= 122; // a-z
+}
+
+// Which single slip turns `target` into `name`, or null when none does.
+// Two shapes, told apart by length alone, each one linear scan with no
+// candidate strings built: the first position where the two disagree is
+// where the slip has to be, and the rest has to line up behind it. A name
+// one shorter than the target (an omission) is never a slip here.
+// Exported for the tests of the shapes themselves.
+export function topNameSlip(name: string, target: string): TopNameSlip | null {
+  const gap = name.length - target.length;
+  if (gap < 0 || gap > 1 || name === target) {
+    return null;
+  }
+  let at = 0;
+  while (at < target.length && name.charCodeAt(at) === target.charCodeAt(at)) {
+    at += 1;
+  }
+
+  if (gap === 0) {
+    // Same length: the two characters at the first disagreement are swapped
+    // and everything after them is identical.
+    if (
+      at + 1 < name.length &&
+      name.charCodeAt(at) === target.charCodeAt(at + 1) &&
+      name.charCodeAt(at + 1) === target.charCodeAt(at) &&
+      name.slice(at + 2) === target.slice(at + 2)
+    ) {
+      return 'transposition';
+    }
+    return null;
+  }
+
+  // One longer: name[at] is extra, and it is a slip only when it repeats the
+  // character before it. Any other extra character is an insertion.
+  if (
+    at > 0 &&
+    name.charCodeAt(at) === name.charCodeAt(at - 1) &&
+    isLowercaseLetter(name.charCodeAt(at)) &&
+    name.slice(at + 1) === target.slice(at)
+  ) {
+    return 'duplication';
+  }
+  return null;
+}
+
+// The top-name slip, searched by walking the head of the list, which is
+// short. Rank order, so the most popular target wins. The match keeps the rule name the same edit has always been reported
+// under, so `details.matchedBy` does not gain a value; `details.slip` is
+// what says it was raised.
+function slipMatch(name: string, corpus: Corpus): Match | null {
+  const top = corpus.topNames;
+  const limit = top.length < TOP_NAME_SLIP_MAX_RANK ? top.length : TOP_NAME_SLIP_MAX_RANK;
+  for (let index = 0; index < limit; index += 1) {
+    const target = top[index];
+    if (target.length < MIN_TOP_NAME_SLIP_TARGET_LENGTH) {
+      continue;
+    }
+    const gap = name.length - target.length;
+    if (gap < 0 || gap > 1) {
+      continue;
+    }
+    const slip = topNameSlip(name, target);
+    if (slip === null || sameScopeTails(name, target) !== null) {
+      continue;
+    }
+    const targetRank = index + 1;
+    return slip === 'transposition'
+      ? { rule: 'character-transposition', target, targetRank, slip }
+      : { rule: 'character-repetition', target, targetRank, slip };
+  }
+  return null;
 }
 
 function aliasMatch(name: string, ctx: CheckContext): Match | null {
@@ -356,6 +533,9 @@ function distanceMatch(name: string, corpus: Corpus): Match | null {
   const top = corpus.topNames;
   for (let index = 0; index < top.length; index += 1) {
     const target = top[index];
+    if (belowResemblanceFloor(target)) {
+      continue;
+    }
     const shared = sameScopeTails(name, target);
     const compareName = shared === null ? name : shared.nameTail;
     const compareTarget = shared === null ? target : shared.targetTail;
@@ -394,14 +574,36 @@ function matchName(name: string, ctx: CheckContext, index: TopIndex): Match | nu
     return null;
   }
 
-  return (
-    separatorMatch(name, ctx.corpus, index) ??
-    scopeMatch(name, ctx.corpus, index) ??
-    repetitionMatch(name, ctx.corpus, index) ??
-    transpositionMatch(name, ctx.corpus, index) ??
-    keyboardMatch(name, ctx.corpus, index) ??
-    distanceMatch(name, ctx.corpus)
-  );
+  // A published name under the same npm scope as the name it resembles
+  // ("@unocss/preset-wind4" beside "@unocss/preset-wind3") was published by
+  // that scope's owner: nobody else can publish under a scope, so it is a
+  // sibling, not a squat (audit 2026-10-28, N-c, from vitest's lockfile).
+  // Only a name the corpus knows: an unpublished same-scope name is still
+  // the hallucination the existence check reports, and its resemblance is
+  // still worth saying. Each rule is tried in turn, so a sibling skipped
+  // here can still match an unscoped target through a later rule.
+  const known = ctx.corpus.hasName(name);
+  //
+  // The slip is tried first: it is the only rule that changes a severity,
+  // so a name it covers must not be reported by a later rule against some
+  // other target and stay low. It never returns a same-scope pair, so the
+  // sibling skip below cannot apply to it.
+  const rules: Array<() => Match | null> = [
+    () => slipMatch(name, ctx.corpus),
+    () => separatorMatch(name, ctx.corpus, index),
+    () => scopeMatch(name, ctx.corpus, index),
+    () => repetitionMatch(name, ctx.corpus, index),
+    () => transpositionMatch(name, ctx.corpus, index),
+    () => keyboardMatch(name, ctx.corpus, index),
+    () => distanceMatch(name, ctx.corpus),
+  ];
+  for (const rule of rules) {
+    const match = rule();
+    if (match !== null && !(known && sameScopeTails(name, match.target) !== null)) {
+      return match;
+    }
+  }
+  return null;
 }
 
 // Confidence, not proximity, decides severity. The alias list is 48 pairs
@@ -419,8 +621,89 @@ function matchName(name: string, ctx: CheckContext, index: TopIndex): Match | nu
 // of the default gate. See the README for how this is expected to change
 // once popularity asymmetry data lets a resemblance rule tell "unpopular"
 // from "merely absent from the list" (0.2.0).
+//
+// The one exception is the top-name slip (0.22.0, issue 176; see the
+// constants at the top of this file): medium, which the default failOn
+// blocks. It was measured the same way before it was allowed to block, and
+// the number is in docs/INVARIANTS.md.
 function severityFor(match: Match): Severity {
-  return match.rule === 'alias-list' ? 'critical' : 'low';
+  if (match.rule === 'alias-list') {
+    return 'critical';
+  }
+  return match.slip === undefined ? 'low' : 'medium';
+}
+
+// npm packages-map keys nest as node_modules/<parent>/node_modules/<name>.
+// The parent is the folder immediately above the last nested node_modules,
+// which keeps a scoped parent ("@babel/core") intact. A top-level install
+// ("node_modules/raect") has no parent. pnpm entries carry no lockPath.
+//
+// The path is a key of the lockfile's packages map, so whoever wrote the
+// lockfile wrote the parent: a key can hold a sentence, quotes or control
+// characters. A parent is returned only when it is shaped like an npm
+// package name (config.ts, the rule the deny list reads a name with), so
+// nothing else from the key reaches a finding. A parent that is not is
+// dropped; the finding it would have been named on is still reported.
+function parentFromNpmLockPath(lockPath: string): string | null {
+  const nested = '/node_modules/';
+  const at = lockPath.lastIndexOf(nested);
+  if (at <= 0) {
+    return null;
+  }
+  const parentPath = lockPath.slice(0, at);
+  const marker = 'node_modules/';
+  const parentAt = parentPath.lastIndexOf(marker);
+  if (parentAt === -1) {
+    return null;
+  }
+  const parent = parentPath.slice(parentAt + marker.length);
+  return isNpmPackageNameShape(parent) ? parent : null;
+}
+
+// How many parents a finding names. A lockfile can nest one name under
+// thousands of parents; the finding names the first three in name order
+// and counts the rest.
+const MAX_NAMED_LOCKFILE_PARENTS = 3;
+
+function entryInstallsName(entry: { name: string; packageName: string; after: { nameField?: string } }, registryName: string): boolean {
+  return entry.packageName === registryName || entry.name === registryName || entry.after.nameField === registryName;
+}
+
+function lockfileArrival(
+  ctx: CheckContext,
+  registryName: string,
+  lockfilePath: string
+): { declared: boolean; parents: string[]; parentCount: number } {
+  const seen = new Set<string>();
+  let declared = false;
+  for (const entry of ctx.delta.lockEntryChanges) {
+    if (entry.lockfilePath !== lockfilePath) {
+      continue;
+    }
+    if (!entryInstallsName(entry, registryName)) {
+      continue;
+    }
+    if (entry.declared === true) {
+      declared = true;
+    }
+    // A version bump at a path the comparison side already had is not a
+    // new install, so it is not where this name arrived.
+    if (entry.atPathBefore !== undefined && entry.atPathBefore !== null) {
+      continue;
+    }
+    const lockPath = entry.after.lockPath;
+    if (lockPath === undefined) {
+      continue;
+    }
+    const parent = parentFromNpmLockPath(lockPath);
+    if (parent !== null) {
+      seen.add(parent);
+    }
+  }
+  // Name order, by code unit, so the three that are named do not depend on
+  // the order the lockfile lists its entries in.
+  const sorted = [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { declared, parents: sorted.slice(0, MAX_NAMED_LOCKFILE_PARENTS), parentCount: sorted.length };
 }
 
 function describe(rule: MatchRule): string {
@@ -451,7 +734,7 @@ export const typosquatCheck: Check = (ctx) => {
   const index = buildTopIndex(ctx.corpus);
   const findings: Omit<Finding, 'fingerprint'>[] = [];
 
-  for (const { change, registryName } of candidates) {
+  for (const { change, registryName, source } of candidates) {
     const match = matchName(registryName, ctx, index);
     if (match === null) {
       continue;
@@ -467,7 +750,7 @@ export const typosquatCheck: Check = (ctx) => {
     }
 
     const rankNote = match.targetRank === null ? '' : ` (rank ${match.targetRank})`;
-    const via = change.protocol === 'alias' ? ` (aliased by dependency "${change.name}")` : '';
+    const via = aliasedByClause(change);
     const details: Record<string, unknown> = {
       matchedBy: match.rule,
       target: match.target,
@@ -478,14 +761,53 @@ export const typosquatCheck: Check = (ctx) => {
     if (match.distance !== undefined) {
       details.distance = match.distance;
     }
+    if (match.slip !== undefined) {
+      details.slip = match.slip;
+    }
+    const raised =
+      match.slip === undefined
+        ? ''
+        : `That is one slipped keystroke from one of the ${TOP_NAME_SLIP_MAX_RANK} most downloaded ` +
+          'names, so it is reported at medium. ';
 
+    // Issue 163: a name that arrived only through the lockfile is weaker
+    // evidence than one a person typed into a manifest. The resemblance
+    // severity stays as it is; the finding says how the name arrived, and
+    // names the parent when the npm packages-map path records one.
+    let arrived = '';
+    if (source === 'lockfile') {
+      const arrival = lockfileArrival(ctx, registryName, change.manifestPath);
+      // A name a manifest declares is not lockfile-only, even when the
+      // candidate reached this check through the lockfile because the
+      // manifest line itself did not change.
+      if (!arrival.declared) {
+        details.arrivedVia = 'lockfile';
+        if (arrival.parents.length > 0) {
+          details.lockfileParents = arrival.parents;
+        }
+        if (arrival.parents.length > 0) {
+          const named = arrival.parents.map((parent) => `"${parent}"`);
+          const unnamed = arrival.parentCount - arrival.parents.length;
+          if (unnamed > 0) {
+            named.push(`${unnamed} more`);
+          }
+          arrived = `It arrived only through the lockfile, under ${named.join(' and ')}. `;
+        } else {
+          arrived = 'It arrived only through the lockfile. ';
+        }
+      }
+    }
+
+    const severity = severityFor(match);
     findings.push({
       ruleId: 'typosquat',
-      severity: severityFor(match),
+      severity,
       packageName: registryName,
       message:
-        `"${registryName}"${via} ${describe(match.rule)} "${match.target}"${rankNote}. ` +
-        'Confirm the name is the package you meant to install.',
+        `${quotedNpmName(ctx.delta, registryName)}${via} ${describe(match.rule)} "${match.target}"${rankNote}. ` +
+        raised +
+        arrived +
+        resemblanceEnding(severity === 'low' ? 'unpriced' : 'not-only'),
       manifestPath: change.manifestPath,
       details,
     });

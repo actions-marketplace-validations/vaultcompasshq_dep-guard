@@ -1,8 +1,21 @@
-import type { DepChange, LockEntryChange } from '../delta.js';
-import type { LockEntry } from '../lockfiles/types.js';
+import {
+  acceptedTransitiveAliasTarget,
+  comparedOnlyWithUnknown,
+  unknownEarlierEntryNote,
+  type DepChange,
+  type LockEntryChange,
+} from '../delta.js';
+import type { LockEntry, UnreadLocationField } from '../lockfiles/types.js';
 import type { Resolution } from '../resolution.js';
-import { resolutionOf, resolutionKindOf } from '../resolution.js';
+import {
+  registryTarballIdentity,
+  registryTarballPackageName,
+  resolutionOf,
+  resolutionKindOf,
+} from '../resolution.js';
+import { quoted, quotedNpmName, shown } from '../quoting.js';
 import { agreementAcrossCandidates } from './agreement.js';
+import { NON_REGISTRY_SOURCE_RULE } from '../source-rules.js';
 import { comparisonSignal, type ComparisonTamperSignal } from '../tamper-signals.js';
 import type { Diagnostic, Finding } from '../types.js';
 import type { Check } from './types.js';
@@ -11,6 +24,12 @@ import type { Check } from './types.js';
 // resolution of a dependency without ever touching package.json, or
 // repoints the manifest specifier itself at a source the registry never
 // vouched for.
+//
+// Two rule ids come out of this check, decided by which walk read the fact
+// and by nothing else. What a manifest declares (a git or url specifier) is
+// non-registry-source; everything read from a lockfile is lockfile-tamper.
+// Never keyed on whether a lockfile exists: an attacker controls that, and
+// the id would flip when one was added or removed (issue 216).
 //
 // Three independent signals, each severe enough on its own to be
 // critical, and each looked for on both an added AND a changed
@@ -43,6 +62,13 @@ import type { Check } from './types.js';
 // know about this package"; where the bytes are fetched from is not a
 // property of the package, and a resolution swap under an allowed name is
 // exactly the attack an allow entry must not buy.
+
+// How a finding names an unread location field, never its value.
+const UNREAD_LOCATION_WORDS: Record<UnreadLocationField, string> = {
+  _resolved: 'a "_resolved" field',
+  resolved: 'a "resolved" that is not a URL or a link path',
+  version: 'no "resolved" and a "version" that is not a plain semver version',
+};
 
 // An integrity value is not one opaque string: it names the algorithm that
 // produced the digest ("sha512-<base64>"), and comparing two of them
@@ -178,6 +204,58 @@ function isCommitPinnedGitSpecifier(specifier: string): boolean {
   return IMMUTABLE_GIT_REF.test(specifier.slice(hashIndex + 1));
 }
 
+// pip's and uv's VCS grammar, for a URL a Python manifest's user wrote:
+// "git+<scheme>://<netloc><path>@<ref>[?query][#fragment]". The ref is what
+// follows the LAST "@" of the path, the way pip splits it (urlsplit, then
+// path.rsplit("@", 1)); the fragment carries egg= and subdirectory=, never a
+// ref. The netloc ends at the first "/", "?" or "#", so an "@" in userinfo
+// ("git+ssh://git@host/...", "git+https://user:token@host/...") is never
+// read as one. git+ schemes only: an hg, svn or bzr revision is not judged
+// here, and the scp-like "git+git@host:path" form, which pip does not
+// accept, has no "://" and reads as unpinned. The ref must pass the same
+// full-object-id test as the "#" form above.
+function isCommitPinnedPythonGitUrl(specifier: string): boolean {
+  if (!/^git\+[a-z][a-z0-9+.-]*:\/\//i.test(specifier)) {
+    return false;
+  }
+  const rest = specifier.slice(specifier.indexOf('://') + 3);
+  const netlocEnd = rest.search(/[/?#]/);
+  if (netlocEnd === -1 || rest[netlocEnd] !== '/') {
+    return false;
+  }
+  const afterNetloc = rest.slice(netlocEnd);
+  const pathEnd = afterNetloc.search(/[?#]/);
+  const urlPath = pathEnd === -1 ? afterNetloc : afterNetloc.slice(0, pathEnd);
+  const at = urlPath.lastIndexOf('@');
+  if (at === -1) {
+    return false;
+  }
+  return IMMUTABLE_GIT_REF.test(urlPath.slice(at + 1));
+}
+
+// Which grammar applies is decided by where the specifier came from, never
+// by its shape. A Python URL the user wrote (DepChange.pipGrammar) is read
+// in pip's grammar alone: pip ignores a fragment that is not egg= or
+// subdirectory= and installs the default branch, so "#<sha>" there pins
+// nothing. A poetry, [tool.uv.sources] or Pipfile git table
+// (DepChange.gitTable) pins by its own rev key alone: its specifier is
+// display text, and a "#" or "@" inside the table's git value is URL text the
+// installer hands to pip, while a tag or branch key names a ref that moves.
+// A Python git dependency with neither provenance is not credited at all.
+// An npm specifier is read by its "#" ref.
+function isCommitPinnedChange(change: DepChange): boolean {
+  if (change.protocol !== 'git') {
+    return false;
+  }
+  if (change.python !== true) {
+    return isCommitPinnedGitSpecifier(change.specifier);
+  }
+  if (change.gitTable !== undefined) {
+    return change.gitTable.rev !== null && IMMUTABLE_GIT_REF.test(change.gitTable.rev);
+  }
+  return change.pipGrammar === true && isCommitPinnedPythonGitUrl(change.specifier);
+}
+
 // The `kind` a source-swap finding reports. `DepChange['kind']` is
 // 'added' | 'changed' everywhere else in the engine, and the
 // comparison-derived signals keep exactly those two because they describe
@@ -188,6 +266,26 @@ function isCommitPinnedGitSpecifier(specifier: string): boolean {
 // Record<string, unknown>, so the third value is part of the contract
 // instead of an accident of one expression.
 type ReportedKind = DepChange['kind'] | 'present';
+
+const SEVERITY_RANK: Readonly<Record<Finding['severity'], number>> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+// Which of two findings under one dedupe key is the one to keep: the higher
+// severity, and at equal severity the one that does not credit a commit pin.
+// A finding with no commitPinned detail (every non-git signal) counts as not
+// crediting one. A full tie keeps the finding already held, so the order of
+// the input decides nothing either of these two facts could see.
+function worseThan(candidate: Omit<Finding, 'fingerprint'>, held: Omit<Finding, 'fingerprint'>): boolean {
+  const bySeverity = SEVERITY_RANK[candidate.severity] - SEVERITY_RANK[held.severity];
+  if (bySeverity !== 0) {
+    return bySeverity > 0;
+  }
+  return held.details?.commitPinned === true && candidate.details?.commitPinned !== true;
+}
 
 // Severity and wording for the git-source and url-source signals.
 //
@@ -214,14 +312,29 @@ type ReportedKind = DepChange['kind'] | 'present';
 // is the same self-contradiction the host-changed rule avoids by naming
 // full origins: the reader is told the severity and the text disagree, and
 // believes the text.
+//
+// An unpinned source is critical, with one exception: one a MANIFEST
+// declares, seen with no comparison base AND no trust base, is high (issue
+// 216). There is no evidence on such a scan that anything moved, and high
+// still blocks at the default medium gate. With a comparison base it stays
+// critical, lockfile or no lockfile, because a registry version rewritten to
+// a git source is the attack and nothing the change controls may lower it.
+// A run that names a trust base and no --base has no comparison base, but it
+// is a pull-request run all the same: the head may be what rewrote the
+// dependency, so it keeps critical too, as it had before the exception
+// existed. `trustBaseGiven` moves that one cell and nothing else; the pinned
+// demotion above reads the comparison base alone. `readFrom` is a parameter
+// so that a source read from a lockfile keeps its critical.
 function sourceSwapReport(
+  readFrom: 'manifest' | 'lockfile',
   protocol: 'git' | 'url',
   named: string,
-  packageName: string,
+  quotedName: string,
   pinned: boolean,
-  hasComparisonBase: boolean
+  hasComparisonBase: boolean,
+  trustBaseGiven: boolean
 ): { severity: Finding['severity']; message: string } {
-  const opening = `"${packageName}" resolves via ${named} instead of the registry`;
+  const opening = `${quotedName} resolves via ${named} instead of the registry`;
   if (pinned && !hasComparisonBase) {
     return {
       severity: 'low',
@@ -241,7 +354,7 @@ function sourceSwapReport(
     };
   }
   return {
-    severity: 'critical',
+    severity: readFrom === 'manifest' && !hasComparisonBase && !trustBaseGiven ? 'high' : 'critical',
     message:
       `${opening}, on a reference that is not a pinned commit, so the code it installs can change ` +
       'without this manifest changing.',
@@ -282,14 +395,245 @@ interface ComparisonSubject {
   // after entry succeeds, in which case a message may only state what is
   // true of every one of them.
   candidateCount: number;
+  // The entries come from a pnpm lockfile, which records a registry
+  // resolution as an integrity hash alone and writes a tarball URL only
+  // when it is not the registry's standard one. See impliedRegistryEntry.
+  pnpmEntries?: boolean;
 }
 
-function subjectOfChange(change: DepChange): ComparisonSubject | null {
+const DEFAULT_REGISTRY = 'https://registry.npmjs.org/';
+
+// pnpm omits "tarball" from a registry entry's resolution whenever the URL
+// is the registry's standard one for that name and version, so "no URL"
+// does not mean "no location": it means the tarball the configured registry
+// serves for name@version. Comparing a bare entry to one that has gained a
+// URL as though the bare one had nowhere to compare from let an entry go
+// from {integrity: A} to {integrity: B, tarball: <any host>} at the same
+// version and scan clean. The implied URL is what makes that move a
+// host-changed or tarball-repointed comparison like any other.
+//
+// Only an entry that has an integrity hash and no URL is a registry
+// resolution: a pnpm git, directory, or tarball-by-URL entry carries no
+// hash and no implied location, and giving it one would invent a
+// registry origin for something that never came from one. The registry is
+// the scope's pin if the project .npmrc has one, else its default
+// registry, else the public registry -- the same precedence npm and pnpm
+// apply. A registry value that does not parse as an http(s) URL implies
+// nothing, which leaves the entry as it was rather than guessing.
+function impliedRegistryEntry(
+  entry: LockEntry,
+  name: string,
+  pins: Map<string, string>,
+  defaultRegistry: string | null | undefined
+): LockEntry {
+  if (entry.resolvedUrl !== undefined || entry.integrity === undefined || entry.version === undefined) {
+    return entry;
+  }
+  const scope = name.startsWith('@') && name.includes('/') ? name.slice(0, name.indexOf('/')) : null;
+  const registry = (scope === null ? undefined : pins.get(scope)) ?? defaultRegistry ?? DEFAULT_REGISTRY;
+  const base = registry.endsWith('/') ? registry : `${registry}/`;
+  let parsed: URL;
+  try {
+    parsed = new URL(base);
+  } catch {
+    return entry;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return entry;
+  }
+  const basename = name.includes('/') ? name.slice(name.lastIndexOf('/') + 1) : name;
+  return { ...entry, resolvedUrl: `${base}${name}/-/${basename}-${entry.version}.tgz` };
+}
+
+// The hosts a project legitimately fetches registry tarballs from: the two
+// public registries, plus every host named by a scope pin or the default
+// registry in the project .npmrc.
+export function registryHostsOf(
+  pins: Map<string, string>,
+  defaultRegistry: string | null | undefined
+): ReadonlySet<string> {
+  const hosts = new Set<string>(['registry.npmjs.org', 'registry.yarnpkg.com']);
+  for (const value of [...pins.values(), ...(defaultRegistry === null || defaultRegistry === undefined ? [] : [defaultRegistry])]) {
+    const host = hostOf(value.includes('://') ? value : `https://${value.replace(/^\/+/, '')}`);
+    if (host !== null) {
+      hosts.add(host);
+    }
+  }
+  return hosts;
+}
+
+// The path each .npmrc-named registry is mounted under, per host, for a
+// registry that serves its tarballs below a path ("/api/npm/remote/"). The
+// tarball-name rule strips it before reading a name out of the path, and so
+// does the deny list (checks/deny.ts).
+export function registryBasePathsOf(
+  pins: Map<string, string>,
+  defaultRegistry: string | null | undefined
+): Map<string, string[]> {
+  const byHost = new Map<string, string[]>();
+  for (const value of [...pins.values(), ...(defaultRegistry === null || defaultRegistry === undefined ? [] : [defaultRegistry])]) {
+    let parsed: URL;
+    try {
+      parsed = new URL(value.includes('://') ? value : `https://${value.replace(/^\/+/, '')}`);
+    } catch {
+      continue;
+    }
+    const pathname = parsed.pathname.endsWith('/') ? parsed.pathname : `${parsed.pathname}/`;
+    if (pathname === '/') {
+      continue;
+    }
+    byHost.set(parsed.host, [...(byHost.get(parsed.host) ?? []), pathname]);
+  }
+  return byHost;
+}
+
+const COMMIT_ID_SEGMENT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+// GitHub Packages serves an npm tarball from
+// /download/@scope/name/<version>/<sha>, with no "/-/" segment.
+const GITHUB_PACKAGES_PATH = /^\/download\/(?:@[^/]+\/)?[^/]+\/[^/]+\/[0-9a-f]+$/;
+
+// A canonical "host repo" identity for a git source, so a specifier
+// ("github:o/r#sha", "o/r", "git+ssh://git@github.com/o/r.git",
+// "git@github.com:o/r.git") and a lockfile resolution
+// ("git+ssh://git@github.com/o/r.git#sha", a codeload archive of o/r) that
+// name the SAME repository compare equal, and nothing else does.
+const HOSTED_SCHEME_HOSTS: Record<string, string> = {
+  'github:': 'github.com',
+  'gitlab:': 'gitlab.com',
+  'bitbucket:': 'bitbucket.org',
+  'gist:': 'gist.github.com',
+  'sourcehut:': 'git.sr.ht',
+};
+
+function canonicalRepo(host: string, repoPath: string): string {
+  const cleaned = repoPath.split('#')[0].replace(/^\/+/, '').replace(/\.git$/i, '').toLowerCase();
+  const segments = cleaned.split('/');
+  const repo = host.toLowerCase() === 'codeload.github.com' ? segments.slice(0, 2).join('/') : cleaned;
+  return `${host.toLowerCase() === 'codeload.github.com' ? 'github.com' : host.toLowerCase()} ${repo}`;
+}
+
+// The identity of the source a manifest specifier declares, or null when it
+// cannot be established (in which case nothing is treated as already
+// reported for it).
+function declaredSourceIdentity(protocol: 'git' | 'url', specifier: string): string | null {
+  if (protocol === 'url') {
+    try {
+      const url = new URL(specifier);
+      return `url ${url.host.toLowerCase()} ${url.pathname}`;
+    } catch {
+      return null;
+    }
+  }
+  const lower = specifier.toLowerCase();
+  for (const [scheme, host] of Object.entries(HOSTED_SCHEME_HOSTS)) {
+    if (lower.startsWith(scheme)) {
+      return `git ${canonicalRepo(host, specifier.slice(scheme.length))}`;
+    }
+  }
+  const bare = specifier.replace(/^git\+/i, '');
+  if (bare.includes('://')) {
+    try {
+      const url = new URL(bare);
+      return url.host === '' ? null : `git ${canonicalRepo(url.host, url.pathname)}`;
+    } catch {
+      return null;
+    }
+  }
+  const scp = /^[^@\s/:]+@([^:\s/]+):(.+)$/.exec(specifier);
+  if (scp !== null) {
+    return `git ${canonicalRepo(scp[1], scp[2])}`;
+  }
+  return `git ${canonicalRepo('github.com', specifier)}`;
+}
+
+// What a lockfile entry says about where its bytes come from, judged from
+// the resolved URL alone, for an entry with nothing earlier to compare
+// against. git: a git scheme, or a forge's source archive (the shape pnpm
+// writes for a github dependency). url: any other source that is not a
+// registry the project vouches for.
+//
+// An http(s) URL is judged by HOST first. A host outside the registry set
+// (the two public registries plus every host the project .npmrc names) is a
+// url source whatever its path looks like: the path is the one part of the
+// URL an attacker chooses freely, so a registry-shaped path
+// ("/name/-/file.tgz") on an unknown host proves nothing. The path shape is
+// used only to grade severity (`shaped`), never to clear an entry. A
+// registry that serves tarballs from any path at all (GitHub Packages, for
+// one) is recognised by being named in .npmrc, which is where npm needs it
+// anyway. A local file resolution is not a network source and is left alone.
+function lockEntrySource(
+  entry: LockEntry,
+  registryHosts: ReadonlySet<string>
+): { protocol: 'git' | 'url'; host: string | null; pinned: boolean; shaped: boolean; identity: string | null } | null {
+  if (entry.resolvedUrl === undefined) {
+    return null;
+  }
+  const resolution = resolutionOf(entry.resolvedUrl);
+  if (resolution === null) {
+    return null;
+  }
+  const host = resolution.host === '' ? null : resolution.host;
+  const kind = resolutionKindOf(resolution);
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(entry.resolvedUrl);
+  } catch {
+    parsed = null;
+  }
+  if (kind === 'git') {
+    const pathPinned = COMMIT_ID_SEGMENT.test(parsed?.pathname.split('/').pop() ?? '');
+    return {
+      protocol: 'git',
+      host,
+      pinned: pathPinned || isCommitPinnedGitSpecifier(entry.resolvedUrl),
+      shaped: false,
+      identity: parsed === null || host === null ? null : `git ${canonicalRepo(host, parsed.pathname)}`,
+    };
+  }
+  if (kind === 'url') {
+    return {
+      protocol: 'url',
+      host,
+      pinned: false,
+      shaped: false,
+      identity: parsed === null ? null : `url ${parsed.host.toLowerCase()} ${parsed.pathname}`,
+    };
+  }
+  if (kind === 'registry' && !registryHosts.has(resolution.host)) {
+    const shaped =
+      registryTarballPackageName(entry.resolvedUrl) !== null ||
+      (parsed !== null && GITHUB_PACKAGES_PATH.test(parsed.pathname));
+    return {
+      protocol: 'url',
+      host,
+      pinned: false,
+      shaped,
+      identity: parsed === null ? null : `url ${parsed.host.toLowerCase()} ${parsed.pathname}`,
+    };
+  }
+  return null;
+}
+
+// Whether an entry is fetched from a registry this project names: no
+// resolved URL (npm fetches the name and version from the configured
+// registry) or a registry-shaped URL on one of `registryHosts`. A git, url,
+// local or off-host source is not.
+export function resolvesFromNamedRegistry(entry: LockEntry, registryHosts: ReadonlySet<string>): boolean {
+  if (entry.resolvedUrl === undefined) {
+    return true;
+  }
+  const resolution = resolutionOf(entry.resolvedUrl);
+  return resolution !== null && resolutionKindOf(resolution) === 'registry' && registryHosts.has(resolution.host);
+}
+
+function subjectOfChange(change: DepChange, pnpmEntries: boolean): ComparisonSubject | null {
   const { before, after } = change;
   if (before === undefined || after === undefined) {
     return null;
   }
   return {
+    pnpmEntries,
     packageName: change.registryName,
     manifestPath: change.manifestPath,
     kind: change.kind,
@@ -306,6 +650,13 @@ function priorSide(subject: ComparisonSubject): string {
   return subject.candidateCount > 1
     ? `every one of the ${subject.candidateCount} earlier entries recorded under this name`
     : 'before';
+}
+
+// A comparison signal in a message: its name, and the origin folded into it
+// (comparisonSignal) the way every message prints one.
+function shownSignal(signal: string): string {
+  const colon = signal.indexOf(':');
+  return colon === -1 ? signal : `${signal.slice(0, colon)}:${shown('origin', signal.slice(colon + 1))}`;
 }
 
 // Every before entry a changed lock entry might be the successor of. One
@@ -416,6 +767,7 @@ function sameOriginRegistryPathMove(before: LockEntry, after: LockEntry): boolea
 
 function resolutionFinding(
   subject: ComparisonSubject,
+  quotedName: string,
   signal: Extract<ComparisonTamperSignal, 'host-changed' | 'scheme-downgrade' | 'local-source-changed'>,
   beforeRes: Resolution,
   afterRes: Resolution
@@ -426,8 +778,8 @@ function resolutionFinding(
     severity: 'critical',
     packageName: subject.packageName,
     message: ambiguous
-      ? `"${subject.packageName}" now resolves from origin "${afterRes.origin}", which is not where ${priorSide(subject)} resolved from.`
-      : `"${subject.packageName}" now resolves from origin "${afterRes.origin}" instead of "${beforeRes.origin}".`,
+      ? `${quotedName} now resolves from origin ${quoted('origin', afterRes.origin)}, which is not where ${priorSide(subject)} resolved from.`
+      : `${quotedName} now resolves from origin ${quoted('origin', afterRes.origin)} instead of ${quoted('origin', beforeRes.origin)}.`,
     manifestPath: subject.manifestPath,
     details: {
       // The destination is part of the signal, so a baseline entry accepts
@@ -459,11 +811,11 @@ function resolutionFinding(
 
 export const tamperCheck: Check = (ctx) => {
   const { delta } = ctx;
-  // The format gate does not belong above everything. The git-source and
-  // url-source signals read a manifest specifier and nothing else -- the
-  // audit-mode diagnostic says so in as many words, and the yarn and bun
-  // loaders promise users that lockfile-backed checks fall back to
-  // manifest evidence -- so gating them on a lockfile format would leave a
+  // The format gate does not belong above everything. The manifest walk's
+  // git-source and url-source findings (non-registry-source) read a
+  // specifier and need no lockfile -- the audit-mode diagnostic says so, and
+  // the yarn and bun loaders promise users that lockfile-backed checks fall
+  // back to manifest evidence -- so gating them on a lockfile format would leave a
   // specifier rewritten to "git+https://evil/..." completely unreported in
   // a yarn, a bun, or a lockfile-less repository. The gate sits where the
   // resolution-comparison walks begin instead, which is the only part of
@@ -476,7 +828,7 @@ export const tamperCheck: Check = (ctx) => {
   // lockfile tamper, say -- would each independently produce a finding
   // for the SAME signal, and those hash identically (the fingerprint
   // never sees which alias or manifest key produced the change). Deduped
-  // on (manifestPath, packageName, signal)
+  // on (ruleId, manifestPath, packageName, signal)
   // rather than the pair alone: this check legitimately emits several
   // DISTINCT signals for one dependency (a git-source swap that also
   // lost its integrity hash), and those must not suppress each other.
@@ -485,20 +837,50 @@ export const tamperCheck: Check = (ctx) => {
   // one fact: a tampered entry that a manifest DOES declare is reached by
   // both, produces the same signal string for the same package at the same
   // manifest path, and is reported once.
-  const seen = new Set<string>();
-  const report = (finding: Omit<Finding, 'fingerprint'>): void => {
+  //
+  // On a collision the WORSE finding is kept, wherever it sits in the input:
+  // one manifest can declare a dependency twice (two marker lines, a main
+  // dependency and a dev group), and keeping the first meant a pinned line
+  // above a branch line reported the dependency pinned while the same file
+  // with the lines swapped reported it critical. The kept finding stays at
+  // the slot the first one took, so the output order does not move either.
+  const seen = new Map<string, number>();
+  // The sources the specifier walk already reported, per (manifestPath,
+  // package), as canonical source identities. The lockfile walk skips an
+  // added entry only when its own source IS one of these -- the same repo or
+  // the same url -- so a declared git dependency is not reported a second
+  // time under a differently spelled signal, while a different source
+  // resolved under the same name (a nested copy from another host) is still
+  // reported on its own.
+  const sourceReported = new Map<string, Set<string>>();
+  const registryHosts = registryHostsOf(ctx.npmrcRegistryPins, ctx.npmrcDefaultRegistry);
+  // A null lockfilePath says the finding has no lockfile to name at all (a
+  // Python dependency, which no npm or pnpm lockfile records); undefined
+  // falls back to the delta's primary lockfile.
+  const report = (finding: Omit<Finding, 'fingerprint'>, lockfilePathArg?: string | null): void => {
+    const lockfilePath = lockfilePathArg === null ? undefined : (lockfilePathArg ?? delta.lockfilePath);
     const signal = typeof finding.details?.signal === 'string' ? finding.details.signal : '';
-    const key = JSON.stringify([finding.manifestPath, finding.packageName, signal]);
-    if (seen.has(key)) {
+    // The lockfile is part of the key: the same signal for the same package
+    // in two lockfiles is two facts, and each file has to be named. So is the
+    // rule id: a manifest's git source and another repository's on the same
+    // host carry one signal string, and folding the lockfile's finding into
+    // the manifest's would let a baseline entry for the declared source take
+    // the other with it. The same source seen by both walks never gets this
+    // far twice (sourceReported below).
+    const key = JSON.stringify([finding.ruleId, finding.manifestPath, finding.packageName, signal, lockfilePath ?? '']);
+    // A lockfile finding is a fact about that lockfile, and for a
+    // transitive entry the manifest path is only an anchor -- the
+    // lockfile is the file a reader has to open.
+    const placed = lockfilePath === undefined ? finding : { ...finding, lockfilePath };
+    const at = seen.get(key);
+    if (at === undefined) {
+      seen.set(key, findings.length);
+      findings.push(placed);
       return;
     }
-    seen.add(key);
-    // Every finding this check raises is a fact about a lockfile, and
-    // for a transitive entry the manifest path is only an anchor -- the
-    // lockfile is the file a reader has to open.
-    findings.push(
-      delta.lockfilePath === undefined ? finding : { ...finding, lockfilePath: delta.lockfilePath }
-    );
+    if (worseThan(placed, findings[at])) {
+      findings[at] = placed;
+    }
   };
 
   // Diagnostics are deduplicated on the way in rather than on the way out:
@@ -514,12 +896,16 @@ export const tamperCheck: Check = (ctx) => {
     ctx.diagnostics.push(diagnostic);
   };
 
+  const noteUnknownEarlier = (entryChange: LockEntryChange, outcome: string): void => {
+    note(unknownEarlierEntryNote(entryChange.name, entryChange.after, entryChange.lockfilePath, outcome));
+  };
+
   const noteUnreadableResolution = (packageName: string): void => {
     const inLockfile = delta.lockfilePath === undefined ? '' : ` in ${delta.lockfilePath}`;
     note({
       code: UNREADABLE_RESOLUTION_CODE,
       message:
-        `"${packageName}" has a lockfile entry${inLockfile} whose resolved location could not be read ` +
+        `${quotedNpmName(delta, packageName)} has a lockfile entry${inLockfile} whose resolved location could not be read ` +
         'as a URL, so the host-changed, scheme-downgrade and local-source-changed comparisons could ' +
         'not be evaluated for it',
     });
@@ -540,9 +926,9 @@ export const tamperCheck: Check = (ctx) => {
     note({
       code: AMBIGUOUS_LOCK_ENTRY_CODE,
       message:
-        `"${packageName}": each of the ${candidateCount} earlier entries recorded under this name` +
+        `${quotedNpmName(delta, packageName)}: each of the ${candidateCount} earlier entries recorded under this name` +
         `${inLockfile} could be the counterpart of a changed entry, and they do not agree about it -- ` +
-        `the ${signals.join(', ')} signal held against some of them and not the others, so it was ` +
+        `the ${signals.map(shownSignal).join(', ')} signal held against some of them and not the others, so it was ` +
         'not reported',
     });
   };
@@ -552,7 +938,15 @@ export const tamperCheck: Check = (ctx) => {
   // side was a guess between several candidates, the caller runs this once
   // per candidate and keeps only the verdicts all of them reached.
   const compare = (subject: ComparisonSubject): Omit<Finding, 'fingerprint'>[] => {
-    const { before, after } = subject;
+    const before =
+      subject.pnpmEntries === true
+        ? impliedRegistryEntry(subject.before, subject.packageName, ctx.npmrcRegistryPins, ctx.npmrcDefaultRegistry)
+        : subject.before;
+    const after =
+      subject.pnpmEntries === true
+        ? impliedRegistryEntry(subject.after, subject.packageName, ctx.npmrcRegistryPins, ctx.npmrcDefaultRegistry)
+        : subject.after;
+    const quotedName = quotedNpmName(delta, subject.packageName);
     const raised: Omit<Finding, 'fingerprint'>[] = [];
     const raise = (finding: Omit<Finding, 'fingerprint'>): void => {
       raised.push(finding);
@@ -568,8 +962,8 @@ export const tamperCheck: Check = (ctx) => {
         packageName: subject.packageName,
         message:
           subject.candidateCount > 1
-            ? `"${subject.packageName}" had an integrity hash recorded on ${priorSide(subject)} and has none now.`
-            : `"${subject.packageName}" had an integrity hash recorded before and has none now.`,
+            ? `${quotedName} had an integrity hash recorded on ${priorSide(subject)} and has none now.`
+            : `${quotedName} had an integrity hash recorded before and has none now.`,
         manifestPath: subject.manifestPath,
         details: { signal: comparisonSignal('integrity-removed'), kind: subject.kind },
       });
@@ -605,7 +999,7 @@ export const tamperCheck: Check = (ctx) => {
           ruleId: 'lockfile-tamper',
           severity: 'critical',
           packageName: subject.packageName,
-          message: `"${subject.packageName}" still resolves to the same version from origin "${originLabel(after)}" as ${priorSide(subject)}, but from a different tarball with a different integrity hash.`,
+          message: `${quotedName} still resolves to the same version from origin ${quoted('origin', originLabel(after))} as ${priorSide(subject)}, but from a different tarball with a different integrity hash.`,
           manifestPath: subject.manifestPath,
           details: {
             // The value-bearing subject is the origin the bytes come from,
@@ -633,13 +1027,21 @@ export const tamperCheck: Check = (ctx) => {
       } else {
         // Which of the two signals a rewrite in place is (and whether it is
         // one at all) is the algorithm ladder's answer, not this branch's.
-        const verdict = integrityVerdict(before.integrity, after.integrity);
+        //
+        // The ladder's forgiveness of an upward rehash rests on the same URL
+        // meaning the same bytes. The install reads the judged side's
+        // .npmrc, so when that file differs from the comparison side's, the
+        // same URL text no longer pins the bytes, and nothing is forgiven:
+        // the rewrite is reported as the integrity-changed it would be
+        // without the ladder.
+        const laddered = integrityVerdict(before.integrity, after.integrity);
+        const verdict = laddered === null && ctx.npmrcChanged === true ? 'forged' : laddered;
         if (verdict === 'forged') {
           raise({
             ruleId: 'lockfile-tamper',
             severity: 'critical',
             packageName: subject.packageName,
-            message: `"${subject.packageName}" resolves to the same version from the same URL as ${priorSide(subject)}, but its integrity hash was rewritten.`,
+            message: `${quotedName} resolves to the same version from the same URL as ${priorSide(subject)}, but its integrity hash was rewritten.`,
             manifestPath: subject.manifestPath,
             details: { signal: comparisonSignal('integrity-changed'), kind: subject.kind },
           });
@@ -648,12 +1050,47 @@ export const tamperCheck: Check = (ctx) => {
             ruleId: 'lockfile-tamper',
             severity: 'critical',
             packageName: subject.packageName,
-            message: `"${subject.packageName}" resolves to the same version from the same URL as ${priorSide(subject)}, but its integrity hash was re-recorded under a weaker algorithm.`,
+            message: `${quotedName} resolves to the same version from the same URL as ${priorSide(subject)}, but its integrity hash was re-recorded under a weaker algorithm.`,
             manifestPath: subject.manifestPath,
             details: { signal: comparisonSignal('integrity-downgraded'), kind: subject.kind },
           });
         }
       }
+    } else if (
+      before.integrity !== undefined &&
+      after.integrity !== undefined &&
+      before.integrity !== after.integrity &&
+      before.version === after.version &&
+      (before.resolvedUrl === undefined) !== (after.resolvedUrl === undefined)
+    ) {
+      // A hash rewritten at a held version while exactly one side names a
+      // location at all. sameOriginPair cannot say "same place" about a pair
+      // where one side has no URL, and the early return further down skips
+      // the whole resolution comparison for such a pair, so without this
+      // the rewrite was reported by nothing. (For pnpm the implied registry
+      // URL usually settles the question earlier and this is not reached;
+      // it remains for a pair no URL could be implied for, and for npm
+      // entries that drop "resolved".) There is no location to hold
+      // constant, so the algorithm ladder's forgiveness of a same-URL rehash
+      // does not apply: one version has one tarball and one hash.
+      //
+      // The ladder may still RELABEL here, never forgive: a move to a
+      // weaker algorithm is reported as integrity-downgraded, and every
+      // other answer, an upward rehash included, stays integrity-changed.
+      const downgraded = integrityVerdict(before.integrity, after.integrity) === 'downgraded';
+      raise({
+        ruleId: 'lockfile-tamper',
+        severity: 'critical',
+        packageName: subject.packageName,
+        message: downgraded
+          ? `${quotedName} resolves to the same version as ${priorSide(subject)}, but its integrity hash was re-recorded under a weaker algorithm and only one side records where the tarball comes from.`
+          : `${quotedName} resolves to the same version as ${priorSide(subject)}, but its integrity hash was rewritten and only one side records where the tarball comes from.`,
+        manifestPath: subject.manifestPath,
+        details: {
+          signal: comparisonSignal(downgraded ? 'integrity-downgraded' : 'integrity-changed'),
+          kind: subject.kind,
+        },
+      });
     } else if (
       before.integrity === undefined &&
       before.version === after.version &&
@@ -705,7 +1142,7 @@ export const tamperCheck: Check = (ctx) => {
         // integrity hash to verify the move", the exact inverse of the
         // condition, which would have told a reader the opposite of why the
         // finding exists.
-        message: `"${subject.packageName}" still resolves to the same version from origin "${originLabel(after)}" as ${priorSide(subject)}, but from a different tarball path on the same host, and there was no integrity hash ${subject.candidateCount > 1 ? 'on any of those earlier entries' : 'recorded before'} to verify the move.`,
+        message: `${quotedName} still resolves to the same version from origin ${quoted('origin', originLabel(after))} as ${priorSide(subject)}, but from a different tarball path on the same host, and there was no integrity hash ${subject.candidateCount > 1 ? 'on any of those earlier entries' : 'recorded before'} to verify the move.`,
         manifestPath: subject.manifestPath,
         details: {
           // The value-bearing subject is the origin, exactly as
@@ -758,12 +1195,27 @@ export const tamperCheck: Check = (ctx) => {
         before.integrity === after.integrity;
       const somethingToGoOn =
         beforeRes !== null || afterRes !== null || before.integrity !== after.integrity;
-      if (before.resolvedUrl !== after.resolvedUrl && !bytesVouchedFor && somethingToGoOn) {
+      // Both sides unreadable, no hash on either, the version held, and the
+      // location text moved: no hash proves the bytes changed, but nothing
+      // vouches for them either, and the same version from a different
+      // place is a different artifact. High rather than critical, for the
+      // same reason as tarball-repointed-unverified. A version that moved
+      // stays a diagnostic, as a bump does everywhere else in this engine.
+      const heldAndHashless =
+        before.integrity === undefined &&
+        after.integrity === undefined &&
+        before.version !== undefined &&
+        before.version === after.version;
+      if (
+        before.resolvedUrl !== after.resolvedUrl &&
+        !bytesVouchedFor &&
+        (somethingToGoOn || heldAndHashless)
+      ) {
         raise({
           ruleId: 'lockfile-tamper',
-          severity: 'critical',
+          severity: somethingToGoOn ? 'critical' : 'high',
           packageName: subject.packageName,
-          message: `"${subject.packageName}" now resolves from a location this scan could not read as a URL, and nothing on either side vouches for the bytes it names.`,
+          message: `${quotedName} now resolves from a location this scan could not read as a URL, and nothing on either side vouches for the bytes it names.`,
           manifestPath: subject.manifestPath,
           // No value-bearing subject is folded into the signal, and the
           // unreadable value stays out of the details as well: an
@@ -778,7 +1230,7 @@ export const tamperCheck: Check = (ctx) => {
     // scheme change -- a host change is the more specific, more serious
     // fact regardless of which schemes are involved on either side.
     if (beforeRes.host !== afterRes.host) {
-      raise(resolutionFinding(subject, 'host-changed', beforeRes, afterRes));
+      raise(resolutionFinding(subject, quotedName, 'host-changed', beforeRes, afterRes));
       return raised;
     }
     if (beforeRes.protocol !== afterRes.protocol) {
@@ -792,7 +1244,7 @@ export const tamperCheck: Check = (ctx) => {
       // different guarantees than the one that was already trusted.
       const benignUpgrade = beforeRes.protocol === 'http:' && afterRes.protocol === 'https:';
       if (!benignUpgrade) {
-        raise(resolutionFinding(subject, 'scheme-downgrade', beforeRes, afterRes));
+        raise(resolutionFinding(subject, quotedName, 'scheme-downgrade', beforeRes, afterRes));
       }
       return raised;
     }
@@ -813,7 +1265,7 @@ export const tamperCheck: Check = (ctx) => {
         after.integrity !== undefined &&
         before.integrity === after.integrity;
       if (!bytesVouchedFor) {
-        raise(resolutionFinding(subject, 'local-source-changed', beforeRes, afterRes));
+        raise(resolutionFinding(subject, quotedName, 'local-source-changed', beforeRes, afterRes));
       }
     }
     return raised;
@@ -887,7 +1339,7 @@ export const tamperCheck: Check = (ctx) => {
           severity: 'high',
           packageName: base.packageName,
           message:
-            `"${base.packageName}" changed in a way that is a critical lockfile-tamper finding ` +
+            `${quotedNpmName(delta, base.packageName)} changed in a way that is a critical lockfile-tamper finding ` +
             `against some of the ${candidates.length} earlier entries recorded under this name and ` +
             'not against the others, and this scan cannot tell which of them it succeeds. Treat the ' +
             'entry as suspect and remove the duplicate entries so it can be judged.',
@@ -919,7 +1371,7 @@ export const tamperCheck: Check = (ctx) => {
       // text at all, so the fallback omits the parenthetical rather than
       // falling back to the raw text.
       const host = hostOf(change.specifier);
-      const named = host === null ? `a ${change.protocol} source` : `a ${change.protocol} source ("${host}")`;
+      const named = host === null ? `a ${change.protocol} source` : `a ${change.protocol} source (${quoted('origin', host)})`;
       // A git source pinned to a full commit object id is a different fact
       // from one on a branch or a tag, and reporting both at one
       // unconditional critical hard-blocked the first commit of every
@@ -929,16 +1381,18 @@ export const tamperCheck: Check = (ctx) => {
       // comment there before touching either input, because dropping the
       // comparison-base half turns the check's headline attack shape into
       // a non-blocking note.
-      const pinned = change.protocol === 'git' && isCommitPinnedGitSpecifier(change.specifier);
+      const pinned = isCommitPinnedChange(change);
       const shape = sourceSwapReport(
+        'manifest',
         change.protocol,
         named,
-        change.registryName,
+        change.python === true ? quoted('python-source', change.registryName) : quotedNpmName(delta, change.registryName),
         pinned,
-        delta.hasComparisonBase
+        delta.hasComparisonBase,
+        ctx.trustBaseGiven === true
       );
       report({
-        ruleId: 'lockfile-tamper',
+        ruleId: NON_REGISTRY_SOURCE_RULE,
         severity: shape.severity,
         packageName: change.registryName,
         message: shape.message,
@@ -953,12 +1407,15 @@ export const tamperCheck: Check = (ctx) => {
           // string: the fingerprint is a sha256 over exactly the rule id,
           // the package name, the manifest path and this signal, so a
           // change here would silently invalidate every stored baseline
-          // holding one of these findings.
+          // holding one of these findings, entries recorded under the old
+          // rule id included (baseline.ts, baselineAccepts, rebuilds those
+          // from this same string).
           signal: `${change.protocol === 'git' ? 'git-source' : 'url-source'}${host === null ? '' : `:${host}`}`,
           protocol: change.protocol,
-          // These two signals read a manifest specifier and nothing else,
-          // so they are state signals: they say what a dependency IS,
-          // never that anything happened between two revisions. With no
+          // This walk reads a manifest specifier and nothing else (the
+          // lockfile walk below raises the same two signals from a resolved
+          // URL), so these are state signals: they say what a dependency
+          // IS, never that anything happened between two revisions. With no
           // earlier revision behind the scan every dependency reads as
           // added, and spelling that as `added` told a first-time adopter
           // their years-old pinned dependency had just been introduced.
@@ -976,35 +1433,426 @@ export const tamperCheck: Check = (ctx) => {
           // git only -- a url source has no pin to record.
           ...(change.protocol === 'git' ? { commitPinned: pinned } : {}),
         },
-      });
+      },
+      // A Python dependency is in no npm or pnpm lockfile, so it names
+      // none rather than the delta's primary one, which is unrelated to it.
+      change.python === true ? null : undefined);
+      const declared = declaredSourceIdentity(change.protocol, change.specifier);
+      if (declared !== null) {
+        const declKey = JSON.stringify([change.manifestPath, change.registryName]);
+        const known = sourceReported.get(declKey) ?? new Set<string>();
+        known.add(declared);
+        sourceReported.set(declKey, known);
+      }
     }
 
-    const subject = comparableLockfile ? subjectOfChange(change) : null;
+    const subject = comparableLockfile
+      ? subjectOfChange(change, (change.lockfileFormat ?? delta.lockfileFormat) === 'pnpm')
+      : null;
     if (subject !== null) {
       for (const finding of compare(subject)) {
-        report(finding);
+        // The change knows which lockfile its entries were selected from;
+        // with lockfiles in several directories that is not always the
+        // delta's primary one.
+        report(finding, change.lockfilePath ?? delta.lockfilePath);
       }
     }
   }
+
+  // A registry tarball is the package its lockfile entry names. Judged on
+  // the after entry alone, so it holds whether the version moved or not,
+  // and for an added entry as much as a changed one.
+  //
+  // Every comparison rule above is blind to this by construction: an
+  // ordinary bump moves the version, the URL and the hash together, so a
+  // bump whose URL names ANOTHER package's tarball on the same trusted
+  // registry ("ws" 8.22.0 to 8.22.1, resolved to flatmap-stream's tarball)
+  // reads exactly like an ordinary bump, and lockEntrySource clears every
+  // URL on a trusted registry host whatever its path names. npm ci installs
+  // whatever "resolved" and "integrity" say, and a pull request writes
+  // both. This is lockfile-lint's --validate-package-names.
+  //
+  // What the tarball may name (see docs/INVARIANTS.md):
+  //   - packageName: the manifest's registry name when a manifest declares
+  //     the key (alias targets included), else the lockfile key, which for
+  //     pnpm already is the registry name;
+  //   - for a changed entry, what any earlier candidate's tarball named,
+  //     so an alias that was already reviewed survives a version bump;
+  //   - for an ADDED entry no manifest declares, the entry's vouched
+  //     lookupName: that is how npm records a transitive alias
+  //     ("string-width-cjs" installed from string-width), and an added
+  //     transitive entry's name is checked by nothing else either. A
+  //     declared entry never gets this, because there the manifest has
+  //     said what installs, and a changed entry gets it only when every
+  //     earlier entry is unknown (delta.ts comparedOnlyWithUnknown, with a
+  //     note), because otherwise its earlier tarball already says what it was.
+  // A path on a trusted registry host that names no package is reported at
+  // medium, never passed: a URL this rule cannot read is not one it
+  // approved. pnpm entries with no tarball URL are the implied registry
+  // tarball for their own key and have nothing to check.
+  const registryBasePaths = registryBasePathsOf(ctx.npmrcRegistryPins, ctx.npmrcDefaultRegistry);
+  const tarballIdentityFindings = (entryChange: LockEntryChange): Omit<Finding, 'fingerprint'>[] => {
+    const { after } = entryChange;
+    if (after.resolvedUrl === undefined) {
+      return [];
+    }
+    const resolution = resolutionOf(after.resolvedUrl);
+    if (resolution === null || resolutionKindOf(resolution) !== 'registry' || !registryHosts.has(resolution.host)) {
+      return [];
+    }
+    const basePaths = registryBasePaths.get(resolution.host) ?? [];
+    const kind = (delta.hasComparisonBase ? entryChange.kind : 'present') satisfies ReportedKind;
+    const identity = registryTarballIdentity(after.resolvedUrl, basePaths);
+    if (identity === null) {
+      return [
+        {
+          ruleId: 'lockfile-tamper',
+          severity: 'medium',
+          packageName: entryChange.packageName,
+          message:
+            `${quotedNpmName(delta, entryChange.packageName)} resolves to a URL on the registry host ` +
+            `${quoted('origin', resolution.host)} whose ` +
+            'path does not have the shape of a registry tarball, so this scan cannot tell which package it ' +
+            'installs. If the registry serves tarballs below a path, name that path in the project .npmrc.',
+          manifestPath: entryChange.manifestPath,
+          details: {
+            signal: `unparseable-tarball:${resolution.host}`,
+            kind,
+            host: resolution.host,
+            afterPath: pathLabel(after),
+          },
+        },
+      ];
+    }
+    const expected = new Set<string>([entryChange.packageName]);
+    for (const before of candidatesOfLockEntry(entryChange)) {
+      const earlier = before.resolvedUrl === undefined ? null : registryTarballIdentity(before.resolvedUrl, basePaths);
+      if (earlier !== null) {
+        expected.add(earlier.name);
+      }
+    }
+    const aliasTarget = acceptedTransitiveAliasTarget(entryChange);
+    if (aliasTarget !== null) {
+      if (entryChange.kind === 'changed' && !expected.has(aliasTarget) && identity.name === aliasTarget) {
+        // Accepted only because the earlier entry was unknown
+        // (comparedOnlyWithUnknown): say the comparison stood down.
+        noteUnknownEarlier(
+          entryChange,
+          `its tarball names ${quoted('npm-name', aliasTarget)}, which an alias edge asks for, and was judged as an added alias`
+        );
+      }
+      expected.add(aliasTarget);
+    }
+    if (!expected.has(identity.name)) {
+      return [
+        {
+          ruleId: 'lockfile-tamper',
+          severity: 'critical',
+          packageName: entryChange.packageName,
+          message:
+            `${quotedNpmName(delta, entryChange.packageName)} resolves to the tarball of a different package, ` +
+            `${quoted('npm-name', identity.name)}, on the registry host ${quoted('origin', resolution.host)}. An install would put that package's code under ` +
+            `this name.`,
+          manifestPath: entryChange.manifestPath,
+          details: {
+            // The tarball's package is the value-bearing subject: it is what
+            // the reader was shown and accepts, and it cannot move under a
+            // version bump. The path stays out of the signal.
+            signal: `tarball-name-mismatch:${identity.name}`,
+            kind,
+            tarballPackage: identity.name,
+            afterPath: pathLabel(after),
+          },
+        },
+      ];
+    }
+    const entryVersion = after.version?.split('+')[0];
+    if (
+      entryVersion !== undefined &&
+      identity.version !== undefined &&
+      !entryVersion.includes(':') &&
+      identity.version !== entryVersion
+    ) {
+      return [
+        {
+          ruleId: 'lockfile-tamper',
+          severity: 'high',
+          packageName: entryChange.packageName,
+          message:
+            `${quotedNpmName(delta, entryChange.packageName)} is recorded at version ${shown('version', entryVersion)} ` +
+            `but resolves to the tarball of version ${shown('version', identity.version)} on the registry host ` +
+            `${quoted('origin', resolution.host)}.`,
+          manifestPath: entryChange.manifestPath,
+          details: {
+            signal: 'tarball-version-mismatch',
+            kind,
+            recordedVersion: entryVersion,
+            tarballVersion: identity.version,
+            afterPath: pathLabel(after),
+          },
+        },
+      ];
+    }
+    return [];
+  };
+
+  // An npm entry with no usable "resolved" whose own "name" field differs from its
+  // key installs the package that field names, by name and version (audit
+  // 2026-10-28, B2). npm writes such a field for an alias, and records the
+  // alias as an "npm:<name>@" edge in the dependent's (or the root's)
+  // dependency map, or the manifest declares the alias. With neither, the
+  // field is a substitution nothing asked for. The name checks judge the
+  // named package either way (checks/candidates.ts); this says the swap
+  // itself happened. An entry shipped inside its parent's tarball is never
+  // fetched by name and is left out; a changed entry whose name field did
+  // not move was already reviewed.
+  const unvouchedNameFinding = (entryChange: LockEntryChange): Omit<Finding, 'fingerprint'> | null => {
+    const { after } = entryChange;
+    const field = after.nameField;
+    if (
+      (entryChange.lockfileFormat ?? delta.lockfileFormat) !== 'npm' ||
+      // An empty "resolved" is no resolved to npm (review N-1: it
+      // installed the name field), and one this scan cannot parse is not
+      // a location it can hold the entry to either.
+      (after.resolvedUrl !== undefined && after.resolvedUrl.trim() !== '' && resolutionOf(after.resolvedUrl) !== null) ||
+      after.inBundle === true ||
+      field === undefined ||
+      field === entryChange.name ||
+      field === entryChange.packageName ||
+      (entryChange.aliasTargets ?? []).includes(field) ||
+      candidatesOfLockEntry(entryChange).some((before) => before.nameField === field)
+    ) {
+      return null;
+    }
+    return {
+      ruleId: 'lockfile-tamper',
+      severity: 'medium',
+      packageName: entryChange.packageName,
+      message:
+        `${quotedNpmName(delta, entryChange.packageName)} records "name": ${quoted('npm-name', field)} and no ` +
+        `resolved location, so an install fetches ${quoted('npm-name', field)} and puts it under this name, and nothing in the lockfile or a manifest asks ` +
+        'for that alias.',
+      manifestPath: entryChange.manifestPath,
+      details: {
+        signal: `name-field-unvouched:${field}`,
+        kind: (delta.hasComparisonBase ? entryChange.kind : 'present') satisfies ReportedKind,
+        namedPackage: field,
+        afterPath: pathLabel(after),
+      },
+    };
+  };
 
   // Every entry the lockfile diff produced, whether or not any
   // manifest declares it, and however many entries share one name.
   if (comparableLockfile) {
     for (const entryChange of delta.lockEntryChanges) {
+      for (const finding of tarballIdentityFindings(entryChange)) {
+        report(finding, entryChange.lockfilePath);
+      }
+      const unvouched = unvouchedNameFinding(entryChange);
+      if (unvouched !== null) {
+        report(unvouched, entryChange.lockfilePath);
+      }
       const candidates = candidatesOfLockEntry(entryChange);
-      if (candidates.length === 0) {
-        continue; // an added entry: nothing to compare it against
+      // A git entry whose every earlier candidate is a git source of another
+      // repository installs code from a repository this revision introduced,
+      // whatever host they share, so it gets the added entry's source check
+      // too. The identity is the host and repository path without the
+      // commit (canonicalRepo), so a commit bump of the same repository is
+      // not a move.
+      const afterSource = lockEntrySource(entryChange.after, registryHosts);
+      const gitRepositoryMoved =
+        afterSource !== null &&
+        afterSource.protocol === 'git' &&
+        afterSource.identity !== null &&
+        candidates.length > 0 &&
+        candidates.every((before) => {
+          const earlier = lockEntrySource(before, registryHosts);
+          return (
+            earlier !== null && earlier.protocol === 'git' && earlier.identity !== null && earlier.identity !== afterSource.identity
+          );
+        });
+      // A changed entry whose earlier entries are all unknown (no resolved,
+      // no integrity, no flag) has no host to compare against either, so it
+      // gets the added entry's source check as well as the comparisons.
+      if (candidates.length === 0 || comparedOnlyWithUnknown(entryChange) || gitRepositoryMoved) {
+        // An added entry has nothing to compare against, but where it
+        // comes from is still a fact about it. A changed entry that moved
+        // to a git or non-registry source is caught by the comparisons
+        // below (host-changed and friends); an ADDED one, most often a
+        // transitive dependency nobody declared, was reported by nothing.
+        const source = afterSource;
+        const declaredKey = JSON.stringify([entryChange.manifestPath, entryChange.packageName]);
+        // Skipped only when the declaration's own reported source is THIS
+        // source. Matching on the package name alone would let one declared
+        // git dependency silence every other source resolved under that
+        // name, such as a nested copy fetched from an attacker's host.
+        const alreadyReported =
+          source?.identity !== null &&
+          source?.identity !== undefined &&
+          (sourceReported.get(declaredKey)?.has(source.identity) ?? false);
+        if (source !== null && !alreadyReported) {
+          const pinned = source.pinned;
+          const named = source.host === null ? `a ${source.protocol} source` : `a ${source.protocol} source (${quoted('origin', source.host)})`;
+          const shape =
+            source.protocol === 'git'
+              ? sourceSwapReport(
+                  'lockfile',
+                  'git',
+                  named,
+                  quotedNpmName(delta, entryChange.packageName),
+                  pinned,
+                  delta.hasComparisonBase,
+                  ctx.trustBaseGiven === true
+                )
+              : {
+                  // A registry-shaped path on a host the project does not
+                  // vouch for is graded down, because a private registry
+                  // looks exactly like this; anything else is not.
+                  severity: (source.shaped ? 'high' : 'critical') as Finding['severity'],
+                  message:
+                    `${quotedNpmName(delta, entryChange.packageName)} resolves from ${named}, a host that is not a registry ` +
+                    'this project names, and nothing on this scan vouches for the bytes it serves. If ' +
+                    'it is a private registry you use, declare its host in the project .npmrc (a ' +
+                    '"registry=" line for the default registry, or an "@scope:registry=" line for a ' +
+                    'scoped package) and it will be recognised.',
+                };
+          report(
+            {
+              ruleId: 'lockfile-tamper',
+              severity: shape.severity,
+              packageName: entryChange.packageName,
+              message: shape.message,
+              manifestPath: entryChange.manifestPath,
+              details: {
+                // The same signal strings the specifier walk uses, under this
+                // walk's own rule id. The host is
+                // the resolved URL's own, never the URL (a resolved URL is
+                // where a credential can appear).
+                signal: `${source.protocol === 'git' ? 'git-source' : 'url-source'}${source.host === null ? '' : `:${source.host}`}`,
+                protocol: source.protocol,
+                kind: (delta.hasComparisonBase ? entryChange.kind : 'present') satisfies ReportedKind,
+                host: source.host,
+                ...(source.protocol === 'git' ? { commitPinned: pinned } : {}),
+              },
+            },
+            entryChange.lockfilePath
+          );
+        }
+        if (candidates.length === 0) {
+          continue;
+        }
       }
       const certain = certainFindings(candidates, {
         packageName: entryChange.packageName,
         manifestPath: entryChange.manifestPath,
         kind: entryChange.kind,
         after: entryChange.after,
+        pnpmEntries: (entryChange.lockfileFormat ?? delta.lockfileFormat) === 'pnpm',
       });
       for (const finding of certain) {
-        report(finding);
+        // The entry knows which lockfile it came from; with several at one
+        // root that is not always the delta's primary one.
+        report(finding, entryChange.lockfilePath);
       }
     }
+  }
+
+  // Lockfile shapes npm would act on with no hasInstallScript flag in sight.
+  // Neither is a comparison of resolutions, so neither sits behind the gate
+  // above: an npm file beside a primary lockfile of another format is still
+  // one an install may honour. Reported here rather than under install-script
+  // because a command written into the lockfile is a fact about the lockfile,
+  // not about a package, and allow does not cover lockfile-tamper.
+  for (const { lockfilePath, entryPath, name, valueHash } of delta.lockfileScriptKeys ?? []) {
+    report(
+      {
+        ruleId: 'lockfile-tamper',
+        severity: 'critical',
+        packageName: name,
+        message:
+          `${quoted('lockfile-key', entryPath)} in ${lockfilePath} carries its own "scripts" key. npm never writes that key and ` +
+          'runs lifecycle scripts from it at install, so the commands come from whoever edited this ' +
+          'lockfile, not from the package, and the entry\'s integrity hash does not cover them.',
+        manifestPath: lockfilePath,
+        details: {
+          // Per path: two copies of one name are two edits. Per value, by
+          // hash: a baseline accepts these commands, not whatever replaces them.
+          signal: `lockfile-scripts-key:${entryPath}:${valueHash}`,
+          kind: (delta.hasComparisonBase ? 'changed' : 'present') satisfies ReportedKind,
+          lockfileEntry: entryPath,
+        },
+      },
+      lockfilePath
+    );
+  }
+  // A hasInstallScript value npm would not write: a forged field, critical as
+  // the location shape below is. A truthy one is already read as flagged
+  // (lockfiles/npm.ts installFlagSet), so the install-script rule judges it as
+  // it would a true; this finding says the field itself was edited, whichever
+  // way npm reads it.
+  for (const { lockfilePath, entryPath, name, valueHash } of delta.lockfileInstallFlagShapes ?? []) {
+    report(
+      {
+        ruleId: 'lockfile-tamper',
+        severity: 'critical',
+        packageName: name,
+        message:
+          `${quoted('lockfile-key', entryPath)} in ${lockfilePath} carries a "hasInstallScript" value that is not a boolean. npm ` +
+          'only ever writes true there or leaves the field out, and reads the field by truthiness, so ' +
+          'whoever edited this lockfile decided whether this entry is treated as running an install ' +
+          'script. Regenerate the lockfile with npm.',
+        manifestPath: lockfilePath,
+        details: {
+          signal: `lockfile-install-flag-shape:${entryPath}:${valueHash}`,
+          kind: (delta.hasComparisonBase ? 'changed' : 'present') satisfies ReportedKind,
+          lockfileEntry: entryPath,
+        },
+      },
+      lockfilePath
+    );
+  }
+  for (const { lockfilePath, entryPath, name, valueHash, fields } of delta.lockfileUnreadLocations ?? []) {
+    report(
+      {
+        ruleId: 'lockfile-tamper',
+        severity: 'critical',
+        packageName: name,
+        message:
+          `${quoted('lockfile-key', entryPath)} in ${lockfilePath} states where it installs from in a form dep-guard cannot judge ` +
+          `(${fields.map((field) => UNREAD_LOCATION_WORDS[field]).join('; ')}), so its source was not checked. ` +
+          'Regenerate the lockfile with npm.',
+        manifestPath: lockfilePath,
+        details: {
+          signal: `lockfile-location-shape:${entryPath}:${valueHash}`,
+          kind: (delta.hasComparisonBase ? 'changed' : 'present') satisfies ReportedKind,
+          lockfileEntry: entryPath,
+          fields,
+        },
+      },
+      lockfilePath
+    );
+  }
+  for (const { lockfilePath, lockfileVersion } of delta.lockfileVersionMismatches ?? []) {
+    report(
+      {
+        ruleId: 'lockfile-tamper',
+        severity: 'high',
+        packageName: lockfilePath,
+        message:
+          `${lockfilePath} has a "packages" map beside lockfileVersion ${shown('lockfile-version', lockfileVersion)}. npm writes that ` +
+          'map only at version 2 or above, and below that it reads every package\'s own scripts at install, ' +
+          'so any package here may run one whatever its hasInstallScript flag says. Regenerate the ' +
+          'lockfile with npm.',
+        manifestPath: lockfilePath,
+        details: {
+          signal: 'lockfile-version-mismatch',
+          kind: (delta.hasComparisonBase ? 'changed' : 'present') satisfies ReportedKind,
+          lockfileVersion,
+        },
+      },
+      lockfilePath
+    );
   }
 
   return findings;

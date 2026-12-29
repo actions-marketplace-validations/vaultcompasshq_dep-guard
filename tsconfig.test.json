@@ -5,6 +5,7 @@
     "moduleResolution": "Bundler",
     "composite": false,
     "declaration": false,
-    "noEmit": true
+    "noEmit": true,
+    "types": ["node", "jest"]
   }
 }

@@ -1,7 +1,8 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { loadConfig } from '../src/config.js';
+import { ACKNOWLEDGEABLE_LOCKFILE_NAMES, loadConfig } from '../src/config.js';
+import { LOCKFILE_FILE_NAMES } from '../src/git-source.js';
 import { DepGuardError } from '../src/types.js';
 
 function makeRepo(files: Record<string, string> = {}): string {
@@ -23,6 +24,11 @@ describe('loadConfig', () => {
       extraAliases: {},
       ignorePaths: [],
       online: false,
+      minAgeDays: 7,
+      minAgeAllow: [],
+      acknowledgedLockfiles: [],
+      deny: [],
+      denyUnreadAcknowledged: [],
     });
   });
 
@@ -62,6 +68,11 @@ describe('loadConfig', () => {
       extraAliases: { foo: ['bar'] },
       ignorePaths: ['vendor/'],
       online: false,
+      minAgeDays: 7,
+      minAgeAllow: [],
+      acknowledgedLockfiles: [],
+      deny: [],
+      denyUnreadAcknowledged: [],
     });
   });
 
@@ -156,6 +167,164 @@ describe('loadConfig', () => {
       '.dep-guard.json': JSON.stringify({ ignorePaths: [1, 2] }),
     });
     expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('minAgeDays defaults to 7', () => {
+    const repoRoot = makeRepo();
+    expect(loadConfig(repoRoot).minAgeDays).toBe(7);
+  });
+
+  test('minAgeDays can be overridden in .dep-guard.json', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ minAgeDays: 14 }) });
+    expect(loadConfig(repoRoot).minAgeDays).toBe(14);
+  });
+
+  test('minAgeDays of 0 is accepted (only future-dated publishes are refused)', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ minAgeDays: 0 }) });
+    expect(loadConfig(repoRoot).minAgeDays).toBe(0);
+  });
+
+  test('a negative minAgeDays throws config-invalid', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ minAgeDays: -1 }) });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+    try {
+      loadConfig(repoRoot);
+    } catch (error) {
+      expect((error as DepGuardError).code).toBe('config-invalid');
+    }
+  });
+
+  test('a non-integer minAgeDays throws config-invalid', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ minAgeDays: 1.5 }) });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('a non-numeric minAgeDays throws config-invalid', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ minAgeDays: '7' }) });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('minAgeAllow defaults to an empty array', () => {
+    const repoRoot = makeRepo();
+    expect(loadConfig(repoRoot).minAgeAllow).toEqual([]);
+  });
+
+  // onlineBudgetMs (issue #75): unset by default, so scan.ts can tell "no
+  // opinion configured" apart from an explicit override and pick between
+  // the hook default and the much larger pull-request default itself.
+  // onlineUnchecked (0.16.0, audit B2): "fail" or "note", absent by default
+  // (which reads as "fail"); anything else is invalid config.
+  test.each(['fail', 'note'])('onlineUnchecked %s is accepted', (value) => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ onlineUnchecked: value }) });
+    expect(loadConfig(repoRoot).onlineUnchecked).toBe(value);
+  });
+
+  test.each([['off'], [true], [0]])('onlineUnchecked %p is refused as config-invalid', (value) => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ onlineUnchecked: value }) });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('onlineUnchecked is undefined by default', () => {
+    expect(loadConfig(makeRepo()).onlineUnchecked).toBeUndefined();
+  });
+
+  test('onlineBudgetMs is undefined by default', () => {
+    const repoRoot = makeRepo();
+    expect(loadConfig(repoRoot).onlineBudgetMs).toBeUndefined();
+  });
+
+  test('onlineBudgetMs can be set in .dep-guard.json', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ onlineBudgetMs: 60000 }) });
+    expect(loadConfig(repoRoot).onlineBudgetMs).toBe(60000);
+  });
+
+  test('onlineBudgetMs of 0 is accepted (no online time at all)', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ onlineBudgetMs: 0 }) });
+    expect(loadConfig(repoRoot).onlineBudgetMs).toBe(0);
+  });
+
+  test('a negative onlineBudgetMs throws config-invalid', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ onlineBudgetMs: -1 }) });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+    try {
+      loadConfig(repoRoot);
+    } catch (error) {
+      expect((error as DepGuardError).code).toBe('config-invalid');
+    }
+  });
+
+  test('a non-integer onlineBudgetMs throws config-invalid', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ onlineBudgetMs: 1.5 }) });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('a non-numeric onlineBudgetMs throws config-invalid', () => {
+    const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ onlineBudgetMs: '60000' }) });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('minAgeAllow accepts exact name@version strings, scoped and unscoped', () => {
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({
+        minAgeAllow: ['left-pad@1.0.0', '@acme/widget@2.3.4'],
+      }),
+    });
+    expect(loadConfig(repoRoot).minAgeAllow).toEqual(['left-pad@1.0.0', '@acme/widget@2.3.4']);
+  });
+
+  test('a minAgeAllow entry with no version half throws config-invalid', () => {
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({ minAgeAllow: ['left-pad'] }),
+    });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+    try {
+      loadConfig(repoRoot);
+    } catch (error) {
+      expect((error as DepGuardError).code).toBe('config-invalid');
+    }
+  });
+
+  test('a scoped minAgeAllow entry with no version half throws config-invalid', () => {
+    // The scope's own leading "@" must not be mistaken for the name@version
+    // separator -- "@acme/widget" alone has no version half either.
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({ minAgeAllow: ['@acme/widget'] }),
+    });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('a non-array minAgeAllow value throws config-invalid', () => {
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({ minAgeAllow: 'left-pad@1.0.0' }),
+    });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+  });
+
+  test('a minAgeAllow entry with a caret range throws config-invalid', () => {
+    // An entry has to name one exact release, never a range -- "^1.2.3"
+    // would silence every future release matching that range too, the same
+    // much-bigger-door problem a bare name has.
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({ minAgeAllow: ['left-pad@^1.2.3'] }),
+    });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+    try {
+      loadConfig(repoRoot);
+    } catch (error) {
+      expect((error as DepGuardError).code).toBe('config-invalid');
+    }
+  });
+
+  test('a minAgeAllow entry with an "x" wildcard range throws config-invalid', () => {
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({ minAgeAllow: ['left-pad@1.x'] }),
+    });
+    expect(() => loadConfig(repoRoot)).toThrow(DepGuardError);
+    try {
+      loadConfig(repoRoot);
+    } catch (error) {
+      expect((error as DepGuardError).code).toBe('config-invalid');
+    }
   });
 
   test('extraAliases must be an object', () => {
@@ -288,6 +457,191 @@ describe('loadConfig', () => {
       extraAliases: {},
       ignorePaths: [],
       online: false,
+      minAgeDays: 7,
+      minAgeAllow: [],
+      acknowledgedLockfiles: [],
+      deny: [],
+      denyUnreadAcknowledged: [],
     });
+  });
+});
+
+describe('loadConfig acknowledgedLockfiles', () => {
+  const SHA1 = 'a'.repeat(40);
+  const SHA256 = 'b'.repeat(64);
+
+  test('a root lockfile name and a full lowercase blob id are accepted, split on the last colon', () => {
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({ acknowledgedLockfiles: [`yarn.lock:${SHA1}`, `bun.lockb:${SHA256}`] }),
+    });
+    expect(loadConfig(repoRoot).acknowledgedLockfiles).toEqual([`yarn.lock:${SHA1}`, `bun.lockb:${SHA256}`]);
+  });
+
+  const malformed: Array<[string, unknown]> = [
+    ['a path that is not a root lockfile name', `apps/web/yarn.lock:${SHA1}`],
+    ['an uppercase blob id', `yarn.lock:${'A'.repeat(40)}`],
+    ['a short blob id', 'yarn.lock:abc123'],
+    ['no colon', 'yarn.lock'],
+    ['an empty path', `:${SHA1}`],
+    ['a non-string entry', 7],
+  ];
+  for (const [label, entry] of malformed) {
+    test(`${label} is invalid config`, () => {
+      const repoRoot = makeRepo({ '.dep-guard.json': JSON.stringify({ acknowledgedLockfiles: [entry] }) });
+      expect(() => loadConfig(repoRoot)).toThrow(expect.objectContaining({ code: 'config-invalid' }));
+    });
+  }
+
+  test('the acknowledgeable names are exactly the lockfile names the loader inventories', () => {
+    expect([...ACKNOWLEDGEABLE_LOCKFILE_NAMES].sort()).toEqual([...LOCKFILE_FILE_NAMES].sort());
+  });
+});
+
+describe('loadConfig deny', () => {
+  function denyConfig(deny: unknown, extra: Record<string, unknown> = {}): string {
+    return makeRepo({ '.dep-guard.json': JSON.stringify({ deny, ...extra }) });
+  }
+
+  function refusal(deny: unknown): string {
+    try {
+      loadConfig(denyConfig(deny));
+    } catch (error) {
+      expect(error).toEqual(expect.objectContaining({ code: 'config-invalid' }));
+      return (error as Error).message;
+    }
+    throw new Error('expected config-invalid');
+  }
+
+  test('deny entries load with name, reason, optional versions and reviewBy', () => {
+    const entries = [
+      { name: 'event-stream', reason: 'compromised in 2018 (flatmap-stream)' },
+      { name: 'ua-parser-js', versions: ['0.7.29', '0.8.0', '1.0.0'], reason: 'hijacked releases', reviewBy: '2027-06-30' },
+      { name: '@abandoned-scope/*', reason: 'unmaintained' },
+      { name: 'pypi:ctx', reason: 'account takeover, May 2022' },
+    ];
+    expect(loadConfig(denyConfig(entries)).deny).toEqual(entries);
+  });
+
+  test('a missing, empty or over-length reason is refused', () => {
+    expect(refusal([{ name: 'event-stream' }])).toMatch(/reason/);
+    expect(refusal([{ name: 'event-stream', reason: '   ' }])).toMatch(/reason/);
+    expect(refusal([{ name: 'event-stream', reason: 'x'.repeat(301) }])).toMatch(/reason/);
+    expect(refusal([{ name: 'event-stream', reason: 7 }])).toMatch(/reason/);
+    expect(loadConfig(denyConfig([{ name: 'event-stream', reason: 'x'.repeat(300) }])).deny).toHaveLength(1);
+  });
+
+  test('a reason with a control, bidi or zero-width character is refused', () => {
+    for (const bad of ['line\nbreak', 'esc\u001b[31m', 'c1\u0085', 'rtl‮', 'iso⁦', 'zw​']) {
+      expect(refusal([{ name: 'event-stream', reason: bad }])).toMatch(/reason/);
+    }
+  });
+
+  // The text report removes these four when it prints a reason; a config that
+  // carries one stays valid, and the reason is kept as written.
+  test('a reason with U+2028, U+2029, U+061C or an inner U+FEFF is accepted as written', () => {
+    for (const reason of ['a\u2028b', 'a\u2029b', 'a\u061cb', 'a\ufeffb']) {
+      expect(loadConfig(denyConfig([{ name: 'event-stream', reason }])).deny?.[0].reason).toBe(reason);
+    }
+  });
+
+  test('an unknown entry field is refused, including expires', () => {
+    expect(refusal([{ name: 'event-stream', reason: 'r', expires: '2027-01-01' }])).toMatch(/"expires"/);
+    expect(refusal([{ name: 'event-stream', reason: 'r', version: '1.0.0' }])).toMatch(/"version"/);
+  });
+
+  test('star, prefix glob, empty scope or invalid name refused', () => {
+    for (const name of ['*', 'foo*', '@*/x', '@/x', '@scope/', '', 'a/b', '@a/b/c', 'with space', 'x'.repeat(215), 'pypi:', 'pypi:-bad-']) {
+      expect(refusal([{ name, reason: 'r' }])).toMatch(/name/);
+    }
+    expect(refusal([{ reason: 'r' }])).toMatch(/name/);
+  });
+
+  test('a range or empty versions list refused', () => {
+    for (const versions of [[], ['^1.0.0'], ['1.x'], ['>=1.0.0'], ['1.0.0 - 2.0.0'], ['1.0'], 'v1', [7]]) {
+      expect(refusal([{ name: 'ua-parser-js', versions, reason: 'r' }])).toMatch(/versions/);
+    }
+  });
+
+  test('pypi with versions refused', () => {
+    expect(refusal([{ name: 'pypi:ctx', versions: ['0.1.2'], reason: 'r' }])).toMatch(/versions/);
+  });
+
+  test('reviewBy that is not a real calendar date refused', () => {
+    for (const reviewBy of ['2027-02-30', '2027-13-01', '2027-1-1', '27-01-01', 'tomorrow', 20270101, '2027-02-29']) {
+      expect(refusal([{ name: 'event-stream', reason: 'r', reviewBy }])).toMatch(/reviewBy/);
+    }
+    expect(loadConfig(denyConfig([{ name: 'event-stream', reason: 'r', reviewBy: '2028-02-29' }])).deny).toHaveLength(1);
+  });
+
+  test('plain string entry refused with the shape in the message', () => {
+    expect(refusal(['event-stream'])).toMatch(/\{ "name": .*"reason": .*\}/);
+    expect(refusal({ name: 'event-stream', reason: 'r' })).toMatch(/must be an array/);
+    expect(refusal([null])).toMatch(/object/);
+  });
+
+  test('exact duplicate entries refused, case-insensitively for npm', () => {
+    expect(refusal([
+      { name: 'event-stream', reason: 'one' },
+      { name: 'Event-Stream', reason: 'two' },
+    ])).toMatch(/duplicate/);
+    expect(refusal([
+      { name: 'ua-parser-js', versions: ['1.0.0', '0.7.29'], reason: 'one' },
+      { name: 'ua-parser-js', versions: ['0.7.29', '1.0.0'], reason: 'two' },
+    ])).toMatch(/duplicate/);
+    expect(refusal([
+      { name: 'pypi:Python_Dateutil', reason: 'one' },
+      { name: 'pypi:python-dateutil', reason: 'two' },
+    ])).toMatch(/duplicate/);
+    expect(loadConfig(denyConfig([
+      { name: 'ua-parser-js', versions: ['0.7.29'], reason: 'one' },
+      { name: 'ua-parser-js', versions: ['1.0.0'], reason: 'two' },
+      { name: 'ua-parser-js', reason: 'three' },
+    ])).deny).toHaveLength(3);
+  });
+
+  test('missing or empty deny list raises nothing', () => {
+    expect(loadConfig(makeRepo()).deny).toEqual([]);
+    expect(loadConfig(denyConfig([])).deny).toEqual([]);
+  });
+
+  test('denyUnreadLockfiles accepts fail and note only', () => {
+    expect(loadConfig(denyConfig([], { denyUnreadLockfiles: 'note' })).denyUnreadLockfiles).toBe('note');
+    expect(loadConfig(denyConfig([], { denyUnreadLockfiles: 'fail' })).denyUnreadLockfiles).toBe('fail');
+    expect(loadConfig(makeRepo()).denyUnreadLockfiles).toBeUndefined();
+    for (const value of ['warn', true, 1]) {
+      expect(() => loadConfig(denyConfig([], { denyUnreadLockfiles: value }))).toThrow(
+        expect.objectContaining({ code: 'config-invalid', message: expect.stringMatching(/denyUnreadLockfiles/) })
+      );
+    }
+  });
+
+  test('denyUnreadAcknowledged takes PATH:BLOBID entries on an npm-family lockfile path only', () => {
+    const blob = 'a'.repeat(40);
+    const good = [`test/fixtures/bun/bun.lock:${blob}`, `yarn.lock:${'b'.repeat(64)}`, `apps/web/package-lock.json:${blob}`];
+    expect(loadConfig(denyConfig([], { denyUnreadAcknowledged: good })).denyUnreadAcknowledged).toEqual(good);
+    expect(loadConfig(makeRepo()).denyUnreadAcknowledged).toEqual([]);
+    for (const value of [
+      'yarn.lock',
+      [`yarn.lock`],
+      [`apps/web/package.json:${blob}`],
+      [`../other/yarn.lock:${blob}`],
+      [`/abs/yarn.lock:${blob}`],
+      [`apps\\web\\yarn.lock:${blob}`],
+      [`apps/./web/yarn.lock:${blob}`],
+      [`yarn.lock:${'A'.repeat(40)}`],
+      [`yarn.lock:abc`],
+    ]) {
+      expect(() => loadConfig(denyConfig([], { denyUnreadAcknowledged: value }))).toThrow(
+        expect.objectContaining({ code: 'config-invalid', message: expect.stringMatching(/denyUnreadAcknowledged/) })
+      );
+    }
+  });
+
+  test('a local file deny list replaces the committed one, shallow like every key', () => {
+    const repoRoot = makeRepo({
+      '.dep-guard.json': JSON.stringify({ deny: [{ name: 'event-stream', reason: 'r' }] }),
+      '.dep-guard.local.json': JSON.stringify({ deny: [] }),
+    });
+    expect(loadConfig(repoRoot).deny).toEqual([]);
   });
 });

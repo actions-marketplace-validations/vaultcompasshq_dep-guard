@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { fingerprintFinding } from '../src/fingerprint.js';
 import { scan, checkSingle } from '../src/scan.js';
 import { DepGuardError } from '../src/types.js';
 
@@ -173,6 +174,72 @@ describe('pull-request mode: a head-side config never takes effect', () => {
     ]);
   });
 
+  // Issue #75: onlineBudgetMs is a control input like every other
+  // .dep-guard.json key, read from the base ref via the same trust-base
+  // path -- no manifest change needed here, only a config-only pull
+  // request. With no dependency added at all, every one of the four online
+  // steps' candidate lists is empty, so this never makes a real network
+  // request even though online:true is committed at the base: the proof
+  // that the head's onlineBudgetMs did not take effect is that the run's
+  // JSON online.budgetMs still reports the BASE value, not the (much
+  // smaller) one the pull request tried to set.
+  test('an acknowledgedLockfiles entry the pull request adds is named in the proposal', async () => {
+    const entry = `yarn.lock:${'c'.repeat(40)}`;
+    await makeBase({ failOn: 'medium' });
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'medium', acknowledgedLockfiles: [entry] }));
+    await commitAll('acknowledge a lockfile');
+
+    const result = await scanPullRequest();
+
+    expect(result.trustBase?.proposals).toEqual([
+      `config changed in this pull request (proposed: acknowledgedLockfiles ${entry})`,
+    ]);
+  });
+
+  test('a minAgeDays the pull request lowers is named in the proposal', async () => {
+    await makeBase({ failOn: 'medium', minAgeDays: 7 });
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'medium', minAgeDays: 1 }));
+    await commitAll('lower the minimum age');
+
+    const result = await scanPullRequest();
+
+    expect(result.trustBase?.proposals).toEqual([
+      'config changed in this pull request (minAgeDays lowered to 1)',
+    ]);
+  });
+
+  test('a minAgeAllow entry the pull request adds is named in the proposal, and one it removes is counted', async () => {
+    await makeBase({ failOn: 'medium', minAgeAllow: ['left-pad@1.3.0'] });
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'medium', minAgeAllow: ['lodash@4.17.21'] }));
+    await commitAll('swap the minimum age exemption');
+
+    const result = await scanPullRequest();
+
+    expect(result.trustBase?.proposals).toEqual([
+      'config changed in this pull request (proposed: minAgeAllow lodash@4.17.21; 1 entries removed)',
+    ]);
+  });
+
+  test('an onlineBudgetMs the pull request changes is reported as a proposal and does not take effect', async () => {
+    await makeBase({ failOn: 'medium', online: true, onlineBudgetMs: 5000 });
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'medium', online: true, onlineBudgetMs: 1 }));
+    await commitAll('lower the online budget');
+
+    const result = await scanPullRequest();
+
+    expect(result.trustBase?.configChanged).toBe(true);
+    expect(result.trustBase?.proposals).toEqual([
+      'config changed in this pull request (onlineBudgetMs set to 1)',
+    ]);
+    expect(result.run.online).toMatchObject({
+      enabled: true,
+      budgetMs: 5000,
+      lookupsAttempted: 0,
+      lookupsSkippedByDeadline: 0,
+      deadlineExceeded: false,
+    });
+  });
+
   test('an internalScopes entry the pull request adds does not re-route the finding', async () => {
     await makeBase();
     const scoped = '@acme/hallucinated-helper';
@@ -213,6 +280,42 @@ describe('pull-request mode: a head-side config never takes effect', () => {
     expect(result.trustBase?.proposals).toEqual([
       'baseline changed in this pull request (1 baseline entries added)',
     ]);
+  });
+
+  // Issue 216: the second baseline lookup, for a source accepted while it was
+  // still reported as lockfile-tamper, reads the base ref's baseline like the
+  // first. The entry is on one side only in each half.
+  test('an old lockfile-tamper entry accepts a declared git source from the base baseline and never from the head', async () => {
+    const entry = fingerprintFinding({
+      ruleId: 'lockfile-tamper',
+      severity: 'critical',
+      packageName: 'dep',
+      message: '',
+      manifestPath: 'package.json',
+      details: { signal: 'git-source' },
+    });
+    const declare = (): Promise<void> => write('package.json', manifestJson({ dep: 'github:o/dep' }));
+
+    await makeBase();
+    await declare();
+    await write('.dep-guard.baseline.json', baselineJson([entry]));
+    await commitAll('add a git source and baseline it under the old id');
+    const fromHead = await scanPullRequest();
+    expect(fromHead.findings.map((finding) => finding.ruleId)).toEqual(['non-registry-source']);
+    expect(fromHead.suppressed).toBe(0);
+    expect(fromHead.exitCode).toBe(1);
+
+    await git('checkout', '-q', 'main');
+    await write('.dep-guard.baseline.json', baselineJson([entry]));
+    await commitAll('accept it on the base');
+    await git('checkout', '-q', '-b', 'second');
+    await declare();
+    await write('.dep-guard.baseline.json', baselineJson([]));
+    await commitAll('add the git source, and drop the entry on the head');
+    const fromBase = await scanPullRequest();
+    expect(fromBase.findings).toEqual([]);
+    expect(fromBase.suppressed).toBe(1);
+    expect(fromBase.exitCode).toBe(0);
   });
 
   test('a config the pull request adds where the base had none falls back to defaults', async () => {
@@ -464,6 +567,57 @@ describe('pull-request mode: .npmrc scope pins are a control input', () => {
   });
 });
 
+// Issue #66's fix reads the head's default registry the same way it reads
+// the head's scope pins: through isRegularFileMode, never through a
+// symlink's target text. This is the same guard readControlFileAtRef's own
+// symlink note describes for the scope-pin map, applied to
+// parseNpmrcDefaultRegistry's own call, and it earns its own test rather
+// than riding on the scope-pin one because the two are read by two
+// separate calls in loadTrustedControls (trust-base.ts, both gated on
+// isRegularFileMode(headNpmrcFile.mode)).
+describe('pull-request mode: a symlinked head npmrc is not read for the default registry', () => {
+  const PRIVATE_DEFAULT = 'registry=https://npm.corp.example/\n';
+
+  test('a head npmrc turned into a symlink is not read for the default registry, even when its target STRING is itself a valid registry= line', async () => {
+    repo = await mkdtemp(path.join(tmpdir(), 'dep-guard-trust-'));
+    tempDirs.push(repo);
+    await git('init', '-q', '-b', 'main');
+    await git('config', 'user.email', 'test@example.invalid');
+    await git('config', 'user.name', 'dep guard test');
+    await git('config', 'commit.gpgsign', 'false');
+    await write('package.json', manifestJson({}));
+    await write('package-lock.json', lockJson({}));
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'medium' }));
+    await write('.npmrc', PRIVATE_DEFAULT);
+    await commitAll('base state with a private default registry');
+    await git('checkout', '-q', '-b', 'feature');
+    await addUnknownDependency();
+    // git stores a symlink's blob content as the LINK TARGET STRING, not
+    // the referenced file's contents (confirmed against a scratch repo: `git
+    // show <ref>:.npmrc` on a symlink prints the target path verbatim). So
+    // the read this guard exists to block is not "the file the link points
+    // at", it is "the raw target text itself", and the only way to prove the
+    // guard matters is to make that raw text parse as a real registry= line
+    // if the guard were missing. The target is chosen to match the BASE's
+    // own default registry byte for byte (no trailing newline, since a
+    // symlink target carries none): if the guard were missing, parsing it
+    // would equal the base's value and "default registry changed" would
+    // never be proposed, even though the head's npmrc is no longer a
+    // regular file at all.
+    await rm(path.join(repo, '.npmrc'));
+    await symlink(PRIVATE_DEFAULT.trimEnd(), path.join(repo, '.npmrc'));
+    await commitAll('point the npmrc at a symlink target that is itself a registry= line');
+
+    const result = await scanPullRequest();
+
+    expect(result.trustBase?.npmrcShapeChange).toBe('symlink');
+    expect(result.trustBase?.npmrcChanged).toBe(true);
+    expect(
+      result.trustBase?.proposals.some((p) => p.includes('default registry changed'))
+    ).toBe(true);
+  });
+});
+
 describe('pull-request mode: what the config parenthetical distinguishes', () => {
   test('a pull request that only removes entries says so rather than going bare', async () => {
     await makeBase({ failOn: 'medium', allow: ['one', 'two'], ignorePaths: ['vendor'] });
@@ -614,6 +768,29 @@ describe('pull-request mode: the ref itself', () => {
     });
   });
 
+  // The message names both ways a different commit shares HEAD's tree: the
+  // head commit against its own merge when the base has not moved, and the
+  // base branch against a pull request with no net change. It once said only
+  // that "a pull request's merge ref looks exactly like this", which reads as
+  // though every pull request does.
+  test('the identical-tree refusal names the head-commit and the no-net-change cases', async () => {
+    await makeBase();
+    await addUnknownDependency();
+    await commitAll('add the dependency');
+    const twin = (await git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'twin')).trim();
+
+    const error: unknown = await scanPullRequest({ trustBase: twin }).then(
+      () => null,
+      (err: unknown) => err
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("a pull request's head commit looks like against its merge commit");
+    expect(message).toContain('a pull request with no net change');
+    expect(message).not.toContain('looks exactly like this');
+  });
+
   test('a ref that is not a usable git ref is refused before it reaches git', async () => {
     await makeBase();
     await addUnknownDependency();
@@ -717,6 +894,89 @@ describe('pull-request mode and --base are different concepts', () => {
   });
 });
 
+// Issue #64: an explicit --base that resolves to HEAD is not itself a
+// trust-base misconfiguration (assertTrustBaseUsable never looks at
+// --base), but once --trust-base is also present it is exactly as empty a
+// comparison -- every dependency reads as unchanged, so every
+// comparison-based signal goes quiet with nothing saying why. This is the
+// companion refusal to "pull-request mode: the ref itself" above, reusing
+// the same commit/tree resolution for the same reason.
+describe('--base resolving to HEAD is refused when --trust-base is present (issue #64)', () => {
+  test('--base HEAD with --trust-base exits with a message naming the tree being judged', async () => {
+    await makeBase();
+    await addUnknownDependency();
+    await commitAll('add the dependency');
+
+    await expect(
+      scan({
+        repoRoot: repo,
+        mode: { kind: 'base', ref: 'HEAD' },
+        corpusDir: FIXTURE_CORPUS,
+        trustBase: 'main',
+      })
+    ).rejects.toMatchObject({
+      code: 'base-is-head',
+      message: expect.stringContaining('the comparison base is the tree being judged'),
+    });
+  });
+
+  test('--base HEAD without --trust-base still runs: a local dirty-tree-vs-HEAD comparison is legitimate', async () => {
+    await makeBase();
+    await addUnknownDependency();
+    await commitAll('add the dependency');
+
+    const result = await scan({
+      repoRoot: repo,
+      mode: { kind: 'base', ref: 'HEAD' },
+      corpusDir: FIXTURE_CORPUS,
+    });
+
+    // HEAD compared against itself is an empty delta -- no findings -- but
+    // the run itself is not refused, which is the property under test.
+    expect(result.findings).toEqual([]);
+    expect(result.trustBase).toBeUndefined();
+  });
+
+  test('a real base ref with --trust-base still runs', async () => {
+    await makeBase();
+    await addUnknownDependency();
+    await write('.dep-guard.json', JSON.stringify({ failOn: 'medium', allow: [UNKNOWN_NAME] }));
+    await commitAll('add the dependency and allow it');
+
+    const result = await scan({
+      repoRoot: repo,
+      mode: { kind: 'base', ref: 'main' },
+      corpusDir: FIXTURE_CORPUS,
+      trustBase: 'main',
+    });
+
+    expect(result.findings).toHaveLength(1);
+    expect(result.trustBase?.ref).toBe('main');
+  });
+
+  test('a different commit carrying an identical tree as --base is refused the same way', async () => {
+    await makeBase();
+    await addUnknownDependency();
+    await commitAll('add the dependency');
+    // Same trick "pull-request mode: the ref itself" uses for --trust-base:
+    // a commit with a different sha and HEAD's exact tree, which is what a
+    // pull request's merge ref looks like when the base has not moved.
+    const twin = (await git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'twin')).trim();
+
+    await expect(
+      scan({
+        repoRoot: repo,
+        mode: { kind: 'base', ref: twin },
+        corpusDir: FIXTURE_CORPUS,
+        trustBase: 'main',
+      })
+    ).rejects.toMatchObject({
+      code: 'base-same-tree',
+      message: expect.stringContaining('identical tree'),
+    });
+  });
+});
+
 describe('checkSingle in pull-request mode', () => {
   test('an allow entry the pull request adds does not make a name safe', async () => {
     await makeBase();
@@ -790,7 +1050,13 @@ describe('no-flag parity', () => {
       mode: { kind: 'base', ref: 'main' },
       corpusDir: FIXTURE_CORPUS,
     });
-    await write('.dep-guard.baseline.json', baselineJson([first.findings[0]?.fingerprint ?? '']));
+    // The one finding shown is the manifest's, merged with the lock entry's
+    // (2026-10-28): it names the lock entry's fingerprint too, and each is
+    // suppressed only by its own baseline entry, so both are baselined.
+    const shown = first.findings[0];
+    const lockfileFingerprint = shown?.details?.lockfileFingerprint;
+    expect(typeof lockfileFingerprint).toBe('string');
+    await write('.dep-guard.baseline.json', baselineJson([shown?.fingerprint ?? '', String(lockfileFingerprint)]));
     await commitAll('baseline it');
 
     const result = await scan({
@@ -800,7 +1066,7 @@ describe('no-flag parity', () => {
     });
 
     expect(result.findings).toHaveLength(0);
-    expect(result.suppressed).toBe(1);
+    expect(result.suppressed).toBe(2);
     expect(result.exitCode).toBe(0);
   });
 });

@@ -26,6 +26,11 @@ gates:
   # a workspace build exits 2 with "corpus-missing" on every commit and
   # every CI run. The published tarball bundles a corpus, so it runs.
   #
+  # The version is the exact devDependencies pin in package.json. Keep it
+  # on the latest published release, and move it in each release pull
+  # request once that version is on npm: a pin left behind means none of
+  # the fixes since protect this repository's own pull requests.
+  #
   # Nothing is lost by that. The working tree is covered by the test suite
   # and by the dogfood bench over real public repositories. What this gate
   # is here for is the other job: catching a bad dependency added to this
@@ -55,7 +60,12 @@ gates:
     enforce: false
     # Handed to this gate unchanged. Keys are its own long flags,
     # without the leading dashes. Example: fail-on: high
-    options: {}
+    options:
+      # No intent contract is frozen here yet, and intent-guard blocks on a
+      # missing contract by default. This reaches the gate as
+      # --no-require-frozen, the same thing conductor init writes for a
+      # repository with no contract. Remove it once a contract is frozen.
+      require-frozen: false
 
 report:
   format: text

@@ -7,6 +7,8 @@
       "url": "https://github.com/npm/cli.git",
       "sha": "4cdcceac047f82571d0ec734e18b87d1d130e042",
       "expectLockfile": "npm",
+      "expectSkip": "lockfile-parse",
+      "skipNote": "workspaces/arborist/test/fixtures/conflict-package-lock/package-lock.json is a deliberately broken npm lockfile (not valid JSON). Every npm lockfile is read at any depth since 0.11.0 and one that does not parse stops the scan whatever ignorePaths says, so no bench config can clear it. Until 0.15.0 the first broken manifest (workspaces/arborist/test/fixtures/bad/package.json) stopped the scan before lockfiles were read and hid this one; 0.15.0 collects every manifest parse failure and lets a lockfile parse error keep its own code.",
       "shape": "npm workspaces monorepo with a v3 package-lock; the format with full coverage, at the size where transitive entries dominate"
     },
     {
@@ -56,6 +58,13 @@
       "url": "https://github.com/eslint/eslint.git",
       "sha": "f3993b0547bace7370e9728ee7408af49d367d76",
       "expectLockfile": "none",
+      "config": {
+        "ignorePaths": [
+          "tests/fixtures/config-file/broken-package-json",
+          "tests/fixtures/ignored-paths/broken-package-json"
+        ]
+      },
+      "configNote": "eslint does not carry these ignorePaths entries upstream and has no .dep-guard.json of its own. The bench applies them so the repository can be measured: the two fixtures are deliberately broken package.json files (not valid JSON), neither is a project (no lockfile, workspace pattern or reference names it), and dep-guard stops on an unparseable stray manifest unless ignorePaths covers it. Findings under these two directories are filtered as a result. The paths are the whole manifest-parse listing of a 0.15.0 scan at the pinned commit.",
       "shape": "no committed lockfile at a size where the manifest alone carries a long dependency list"
     },
     {
@@ -64,6 +73,80 @@
       "sha": "661317e6f91fe7c90306c2c48ea9354562ee9146",
       "expectLockfile": "none",
       "shape": "small, no lockfile, few dependencies; the cheap end of the range"
+    },
+    {
+      "repo": "pallets/flask",
+      "url": "https://github.com/pallets/flask.git",
+      "sha": "d086db856be187255b8ec61ef409357393020f32",
+      "expectLockfile": "none",
+      "shape": "Python project with a pyproject.toml and a uv.lock and no npm lockfile at the root, so the Python manifest and lockfile surface has a baseline; the lockfile one-hot records JavaScript formats only and reads none here"
+    },
+    {
+      "repo": "wagtail/bakerydemo",
+      "url": "https://github.com/wagtail/bakerydemo.git",
+      "sha": "c9b38d7a7170dba8bb84254beb7e5dc5a955e024",
+      "expectLockfile": "npm",
+      "shape": "small Django project whose requirements/ directory chains files together with -r includes"
+    },
+    {
+      "repo": "openedx/credentials",
+      "url": "https://github.com/openedx/credentials.git",
+      "sha": "5988d6cba29b0cb6c65c89c226b01c4fa0838873",
+      "expectLockfile": "npm",
+      "shape": "Python requirements files with -r ../ and -c constraint chains, a real broken include, and tag-pinned git requirements"
+    },
+    {
+      "repo": "smithy-lang/smithy-python",
+      "url": "https://github.com/smithy-lang/smithy-python.git",
+      "sha": "1692e03f047504ee43859f18ddd3e5397c004d5a",
+      "expectLockfile": "none",
+      "shape": "small uv workspace whose members come from a packages/* pattern"
+    },
+    {
+      "repo": "pydantic/pydantic-ai",
+      "url": "https://github.com/pydantic/pydantic-ai.git",
+      "sha": "b86a877bcffd9aaa4b51e7f2e131eff65e23bc3a",
+      "expectLockfile": "npm",
+      "shape": "uv workspace with explicit members plus an npm subproject; pins the SHA-pinned PEP 508 git dependency fixed in 0.16.1"
+    },
+    {
+      "repo": "sveltejs/kit",
+      "url": "https://github.com/sveltejs/kit.git",
+      "sha": "dd2d9754840d013b882aa45c2019e68b84e6b1af",
+      "expectLockfile": "pnpm",
+      "shape": "pnpm workspace with real symlinks outside its workspace patterns"
+    },
+    {
+      "repo": "vercel/turborepo",
+      "url": "https://github.com/vercel/turborepo.git",
+      "sha": "d154e7e9268433823227c3c1ebbfd04748777356",
+      "expectLockfile": "npm",
+      "expectSkip": "lockfile-parse",
+      "skipNote": "Fixture lockfiles in the repository are npm v3 lockfiles with no packages map, which dep-guard reads at any depth and stops on as a lockfile parse error, so no bench config can clear it.",
+      "shape": "monorepo carrying many fixture lockfiles, one of which stops the scan"
+    },
+    {
+      "repo": "cookiecutter/cookiecutter-django",
+      "url": "https://github.com/cookiecutter/cookiecutter-django.git",
+      "sha": "33aca01e5a46c5cf8eb9e405ce133452ba387595",
+      "expectLockfile": "none",
+      "expectSkip": "manifest-parse",
+      "skipNote": "The template's pyproject.toml contains template syntax and is not valid TOML, so the scan stops with a manifest parse error (exit 2) beside the repository's lockfiles.",
+      "shape": "templated pyproject beside lockfiles; a manifest that cannot be parsed"
+    },
+    {
+      "repo": "diegosouzapw/OmniRoute",
+      "url": "https://github.com/diegosouzapw/OmniRoute.git",
+      "sha": "139070680f77728e2309eb4df18463282a1c990a",
+      "expectLockfile": "npm",
+      "shape": "large TypeScript tree with an npm lockfile at the root and nested package-lock files under packages and electron"
+    },
+    {
+      "repo": "safishamsi/graphify",
+      "url": "https://github.com/safishamsi/graphify.git",
+      "sha": "32e5efe935e6844ef39a5e33409e4efe848f2172",
+      "expectLockfile": "none",
+      "shape": "Python project with a pyproject.toml and a uv.lock and no npm lockfile at the root, so the Python manifest and lockfile surface has a baseline; the lockfile one-hot records JavaScript formats only and reads none here"
     }
   ]
 }

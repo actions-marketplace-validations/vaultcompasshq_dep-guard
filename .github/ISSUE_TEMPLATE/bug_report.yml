@@ -1,0 +1,34 @@
+name: Bug report
+description: Something is broken in dep-guard
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. If dep-guard blocked or flagged a dependency it should not have, or let a risky one through, use the false positive or false negative template instead.
+  - type: input
+    id: version
+    attributes:
+      label: dep-guard version
+      description: Output of `dep-guard --version` or npm package version
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How can we reproduce it?
+      description: Commands, minimal manifest or lockfile content (no private package names or internal registry URLs), Action or CLI, OS / Node version.
+    validations:
+      required: true

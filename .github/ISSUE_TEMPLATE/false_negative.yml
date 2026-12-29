@@ -1,0 +1,53 @@
+name: False negative (missed risky dependency)
+description: dep-guard let through a dependency you believe it should have caught.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste private package names or internal registry URLs.** Use public examples or describe the shape instead. If the miss is a way around a security boundary (see SECURITY.md), report it privately instead of here.
+  - type: input
+    id: version
+    attributes:
+      label: dep-guard version
+      description: Output of `dep-guard --version` or npm package version
+    validations:
+      required: true
+  - type: input
+    id: package
+    attributes:
+      label: Package name and ecosystem
+      placeholder: e.g. some-package (npm)
+    validations:
+      required: true
+  - type: input
+    id: rule
+    attributes:
+      label: Rule id and severity (from dep-guard output), if any
+      description: Leave blank if dep-guard reported nothing for this package.
+    validations:
+      required: false
+  - type: dropdown
+    id: online
+    attributes:
+      label: Was --online used?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it should have been caught
+      description: e.g. a typosquat of a popular name, a name that does not exist on the registry, a new install script, a new git or url source, a too-recent publish.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal example
+      description: Smallest manifest or lockfile change that should be flagged but is not. Redact anything private.
+    validations:
+      required: true

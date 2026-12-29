@@ -4,6 +4,8 @@
 //   node scripts/refresh-top-list.mjs --candidates   # gather candidates
 //   node scripts/refresh-top-list.mjs --verify       # verify and rank them
 //   node scripts/refresh-top-list.mjs                # both, in that order
+//   node scripts/refresh-top-list.mjs --check-nominations
+//                                      # judge the nominations, write nothing
 //
 // Two files come out of this, and the split between them is the point.
 //
@@ -39,6 +41,13 @@
 //      read with a scanner rather than executed, and every name it
 //      proposes still has to clear both checks above. Its version and
 //      integrity are recorded in the candidates file header.
+//   4. scripts/data/popularity-nominations.txt, a reviewed file of names our
+//      own recorded runs reported wrongly. It is read, never written, and
+//      never merged into the candidates file, because --verify holds its
+//      names to one check more: over a year on npm. See lib/nominations.mjs.
+//      A refused nomination stops --verify before anything is measured or
+//      written, with exit code 1: a list rebuilt without a name somebody
+//      asked for is not a result to find out about from one line of output.
 //
 // The rate this runs at
 // ---------------------
@@ -49,13 +58,21 @@
 // dominated entirely by scoped names. It is resumable: measurements are
 // cached in the work directory as they are taken.
 
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ALIAS_SEED } from './lib/aliases.mjs';
 import { aliasKeysShadowingTop } from './lib/corpus-guards.mjs';
 import { readNames } from './lib/name-store.mjs';
+import {
+  NOMINATION_MIN_AGE_DAYS,
+  checkNominations,
+  parseNominations,
+  renderNominationLines,
+  renderRankingWarnings,
+  renderReviewerNotes,
+} from './lib/nominations.mjs';
 import {
   DEFAULT_DOWNLOADS_API,
   DEFAULT_REGISTRY,
@@ -82,6 +99,7 @@ const DATA_DIR = path.join(REPO_ROOT, 'scripts', 'data');
 
 const DEFAULTS = {
   candidatesFile: path.join(DATA_DIR, 'popularity-candidates.txt'),
+  nominationsFile: path.join(DATA_DIR, 'popularity-nominations.txt'),
   outFile: path.join(DATA_DIR, 'top-packages.txt'),
   workDir: path.join(REPO_ROOT, '.corpus-work'),
   registry: DEFAULT_REGISTRY,
@@ -110,11 +128,17 @@ const DEFAULTS = {
 const USAGE = `Usage: node scripts/refresh-top-list.mjs [options]
 
   --candidates          gather candidates only
-  --verify              verify and rank existing candidates only
+  --verify              verify and rank existing candidates only; exits 1 and
+                        writes nothing if any nomination is refused
+  --check-nominations   report which nominations pass the floor and the age
+                        check, and why the others do not; writes nothing,
+                        and exits 1 if any is refused
   --candidates-file <p> candidate list (default scripts/data/popularity-candidates.txt)
+  --nominations-file <p> nominations (default scripts/data/popularity-nominations.txt)
   --out <path>          verified list (default scripts/data/top-packages.txt)
   --work-dir <dir>      where the name store and the measurement cache live
-  --floor <n>           last-week downloads a name must clear (default ${DEFAULTS.floor})
+  --floor <n>           last-week downloads a name must clear (default ${DEFAULTS.floor});
+                        a nomination is never held to less than the default
   --registry <url>      registry base URL for search and package metadata
   --downloads-api <url> downloads API base URL
   --delay <ms>          pause between requests (default ${DEFAULTS.delayMs})
@@ -126,12 +150,14 @@ const USAGE = `Usage: node scripts/refresh-top-list.mjs [options]
   -h, --help            print this
 `;
 
-function log(message) {
-  process.stderr.write(`${message}\n`);
-}
-
 function parseArgs(argv) {
-  const options = { ...DEFAULTS, candidates: false, verify: false, sweep: true };
+  const options = {
+    ...DEFAULTS,
+    candidates: false,
+    verify: false,
+    checkNominations: false,
+    sweep: true,
+  };
   const numeric = new Map([
     ['--floor', 'floor'],
     ['--delay', 'delayMs'],
@@ -141,6 +167,7 @@ function parseArgs(argv) {
   ]);
   const strings = new Map([
     ['--candidates-file', 'candidatesFile'],
+    ['--nominations-file', 'nominationsFile'],
     ['--out', 'outFile'],
     ['--work-dir', 'workDir'],
     ['--registry', 'registry'],
@@ -159,6 +186,10 @@ function parseArgs(argv) {
     }
     if (arg === '--verify') {
       options.verify = true;
+      continue;
+    }
+    if (arg === '--check-nominations') {
+      options.checkNominations = true;
       continue;
     }
     if (arg === '--no-sweep') {
@@ -184,6 +215,12 @@ function parseArgs(argv) {
       continue;
     }
     throw new Error(`unknown option ${arg}`);
+  }
+  if (options.checkNominations) {
+    if (options.candidates || options.verify) {
+      throw new Error('--check-nominations writes nothing and cannot be combined with a mode that does');
+    }
+    return options;
   }
   if (!options.candidates && !options.verify) {
     options.candidates = true;
@@ -230,7 +267,7 @@ export function sweepTermsFrom(names, count) {
     .map(([term]) => term);
 }
 
-async function vendorRanking(options, fetchOptions) {
+async function vendorRanking(options, fetchOptions, log) {
   const metadataUrl = `${options.registry}/${options.rankingPackage}`;
   const metadata = await fetchJson(metadataUrl, fetchOptions);
   const version = options.rankingVersion ?? metadata?.['dist-tags']?.latest;
@@ -279,7 +316,7 @@ async function vendorRanking(options, fetchOptions) {
   return { version, integrity, names, publishedAt: metadata?.time?.[version] ?? null };
 }
 
-async function sweepSearch(options, terms, fetchOptions) {
+async function sweepSearch(options, terms, fetchOptions, log) {
   const rows = new Map();
   let requests = 0;
   for (const term of terms) {
@@ -348,6 +385,10 @@ function candidateHeader(values) {
     `  3. The curated seed this repository shipped before this list existed`,
     `     (scripts/lib/top-seed.mjs, ${values.curatedCount} names), carried forward so that`,
     '     replacing a hand-written list cannot silently drop a name from it.',
+    '',
+    'Not merged here: scripts/data/popularity-nominations.txt, a reviewed file',
+    'of names our own recorded runs reported wrongly. --verify reads it',
+    'separately, because its names have to pass an age check as well.',
   ];
 }
 
@@ -384,10 +425,19 @@ function verifiedHeader(values) {
     'a transitive dependency of something that is. It is a bar, not a proof.',
     'Counts can be inflated by anyone willing to spend on it, which is why the',
     'floor is one of three things in the way: candidacy comes from an',
-    'independent ranking rather than self-nomination, the name has to exist in',
-    'a walk this project performed itself, and the alias list is consulted',
-    'before this exemption, so a curated pair cannot be laundered by getting',
-    'onto this list.',
+    'independent ranking, a search sweep, an old seed or our own recorded runs',
+    'and never from a package\'s author, the name has to exist in a walk this',
+    'project performed itself, and the alias list is consulted before this',
+    'exemption, so a curated pair cannot be laundered by getting onto this list.',
+    '',
+    `Nominations, from ${values.nominationsFile}. Each had to pass`,
+    `both checks above and to have been on npm for over ${NOMINATION_MIN_AGE_DAYS} days, by its`,
+    'creation date and by its oldest version still published, going by the',
+    `registry at ${values.registry}. A run with a refused nomination`,
+    'writes no list, so every line here is an accepted one, and accepted',
+    'means listed below.',
+    '',
+    ...(values.nominationLines.length === 0 ? ['  none'] : values.nominationLines.map((line) => `  ${line}`)),
     '',
     `Dropped at verification: ${values.droppedAbsent} absent from the walk,`,
     `${values.droppedUnmeasured} with no download figure, ${values.droppedBelowFloor} below the floor,`,
@@ -421,8 +471,8 @@ function writeCacheFile(cachePath, cache) {
   writeFileSync(cachePath, `${JSON.stringify({ writtenAt: new Date().toISOString(), counts })}\n`);
 }
 
-async function gatherCandidates(options, fetchOptions) {
-  const ranking = await vendorRanking(options, fetchOptions);
+async function gatherCandidates(options, fetchOptions, log) {
+  const ranking = await vendorRanking(options, fetchOptions, log);
 
   let sweepSeen = 0;
   let sweepAdmitted = 0;
@@ -430,7 +480,7 @@ async function gatherCandidates(options, fetchOptions) {
   if (options.sweep) {
     const terms = sweepTermsFrom(ranking.names, options.sweepTerms);
     log(`Sweeping registry search over ${terms.length} terms: ${terms.slice(0, 12).join(' ')} ...`);
-    const rows = await sweepSearch(options, terms, fetchOptions);
+    const rows = await sweepSearch(options, terms, fetchOptions, log);
     sweepSeen = rows.size;
     for (const [name, weekly] of rows) {
       if (!isPlausiblePackageName(name)) {
@@ -479,13 +529,7 @@ async function gatherCandidates(options, fetchOptions) {
   log(`Wrote ${merged.length} candidates to ${options.candidatesFile}`);
 }
 
-async function verifyCandidates(options, fetchOptions) {
-  const { names: candidates } = parseNameList(readFileSync(options.candidatesFile, 'utf8'));
-  if (candidates.length === 0) {
-    throw new Error(`${options.candidatesFile} has no candidate names in it`);
-  }
-  log(`Verifying ${candidates.length} candidates.`);
-
+function nameStorePath(options) {
   const namesPath = path.join(path.resolve(options.workDir), 'names.txt');
   if (!existsSync(namesPath)) {
     throw new Error(
@@ -493,10 +537,148 @@ async function verifyCandidates(options, fetchOptions) {
         'scripts/build-corpus.mjs first.'
     );
   }
-  const present = presentIn(readNames(namesPath), candidates);
-  log(`  ${present.size} of ${candidates.length} were seen by the registry walk.`);
+  return namesPath;
+}
 
-  const measurable = candidates.filter((name) => present.has(name));
+function readNominations(options) {
+  return parseNominations(readFileSync(options.nominationsFile, 'utf8'));
+}
+
+async function judgeNominations(options, nominations, fetchOptions, now) {
+  return await checkNominations({
+    nominations,
+    now,
+    floor: options.floor,
+    registry: options.registry,
+    downloadsApi: options.downloadsApi,
+    aliases: ALIAS_SEED,
+    fetchOptions,
+    delayMs: options.delayMs,
+  });
+}
+
+// What the reviewer of an accepted nomination is told: the names it is close
+// to on the list as it stands before this run, read from --out. Information
+// only. It is not written into the list, and it refuses nothing.
+function reviewerNotes(options, judged) {
+  const listed = existsSync(options.outFile)
+    ? parseNameList(readFileSync(options.outFile, 'utf8')).names
+    : null;
+  return renderReviewerNotes(judged, listed);
+}
+
+// A warning for each refused nomination whose name an ordinary source has
+// too. The nominations are judged before candidates are gathered, so this
+// compares with what is on disk at that point and asks nothing: the
+// candidates file and the list at --out, each as an earlier run left it, and
+// either only if it is there. Information only; it changes no exit code.
+function rankingWarnings(options, judged) {
+  if (judged.refused.length === 0) {
+    return [];
+  }
+  const namesIn = (file) => parseNameList(readFileSync(file, 'utf8')).names;
+  const sources = [
+    { label: 'in the candidates file', file: options.candidatesFile },
+    { label: 'on the list as it stands', file: options.outFile },
+  ]
+    .filter(({ file }) => existsSync(file))
+    .map(({ label, file }) => ({ label, names: namesIn(file) }));
+  return renderRankingWarnings(judged, sources);
+}
+
+// The mode that only looks. Everything it has to say goes to stdout.
+async function reportNominations(options, fetchOptions, now, stdout) {
+  const result = await judgeNominations(options, readNominations(options), fetchOptions, now);
+  const lines = [
+    `# Nominations in ${path.relative(REPO_ROOT, options.nominationsFile)}. Nothing was written.`,
+    '# --verify also needs the registry walk to have seen an accepted name.',
+    ...renderNominationLines(result),
+    ...rankingWarnings(options, result),
+    ...reviewerNotes(options, result),
+  ];
+  stdout(`${lines.join('\n')}\n`);
+  return result.refused.length === 0 ? 0 : 1;
+}
+
+// Judges the nominations for --verify, before anything else the run does:
+// before candidates are gathered, before a download is measured, before the
+// cache or the list is written. The caller stops on any refusal, so a run
+// that refused a name leaves every output as it found it. With no
+// nominations this asks nothing and reads nothing but their file.
+async function gateNominations(options, fetchOptions, now, log) {
+  const wanted = readNominations(options);
+  if (wanted.length === 0) {
+    return { accepted: [], refused: [], lines: [] };
+  }
+  const namesPath = nameStorePath(options);
+  const judged = await judgeNominations(options, wanted, fetchOptions, now);
+  const present = presentIn(
+    readNames(namesPath),
+    judged.accepted.map((entry) => entry.name)
+  );
+  const nominations = {
+    accepted: judged.accepted.filter((entry) => present.has(entry.name)),
+    refused: [
+      ...judged.refused,
+      ...judged.accepted
+        .filter((entry) => !present.has(entry.name))
+        .map(({ name, run }) => ({ name, run, reason: 'the registry walk never saw it' })),
+    ],
+  };
+  const lines = renderNominationLines(nominations);
+  for (const line of lines) {
+    log(`  nomination ${line}`);
+  }
+  for (const note of reviewerNotes(options, nominations)) {
+    log(`  ${note}`);
+  }
+  return { ...nominations, lines };
+}
+
+// Loud on purpose. A refused name used to be left off a list that was
+// written all the same, with exit code 0 and one line among thousands.
+function refusedNominationsMessage(options, nominations) {
+  const count = nominations.refused.length;
+  return [
+    `refresh-top-list: nothing was written, because ${count} ${count === 1 ? 'nomination was' : 'nominations were'} refused:`,
+    ...renderNominationLines({ accepted: [], refused: nominations.refused }).map((line) => `  ${line}`),
+    ...rankingWarnings(options, nominations).map((line) => `  ${line}`),
+    'A request that failed is a reason to run this again. Any other refusal stands until',
+    `the line is taken out of ${path.relative(REPO_ROOT, options.nominationsFile)} in a reviewed change.`,
+    '',
+  ].join('\n');
+}
+
+// Exported for its test. main is the only caller a run has.
+export async function verifyCandidates(options, fetchOptions, now, nominations, log) {
+  // main stops the run on a refused nomination before it gets here. This is
+  // the same rule a second time, so that a caller that forgets the first
+  // cannot write a list without a name somebody asked for.
+  if (nominations.refused.length > 0) {
+    const count = nominations.refused.length;
+    throw new Error(
+      `verifyCandidates was called with ${count} refused nomination${count === 1 ? '' : 's'}; ` +
+        'a list is not built while any nomination is refused'
+    );
+  }
+  const { names: proposed } = parseNameList(readFileSync(options.candidatesFile, 'utf8'));
+  if (proposed.length === 0) {
+    throw new Error(`${options.candidatesFile} has no candidate names in it`);
+  }
+  log(`Verifying ${proposed.length} candidates.`);
+
+  const namesPath = nameStorePath(options);
+
+  // The nominations were judged before this was called, and none was
+  // refused: main stops the run otherwise. Each accepted one was seen by the
+  // registry walk and carries the figure measured for it on this run.
+  const nominated = new Map(nominations.accepted.map((entry) => [entry.name, entry.downloads]));
+  const candidates = [...proposed, ...nominated.keys()];
+  const present = presentIn(readNames(namesPath), candidates);
+  const nominationLines = nominations.lines;
+  log(`  ${present.size} names were seen by the registry walk.`);
+
+  const measurable = candidates.filter((name) => present.has(name) && !nominated.has(name));
   const { unscoped, scoped } = splitScoped(measurable);
   log(
     `  measuring ${unscoped.length} unscoped names in batches and ${scoped.length} scoped names ` +
@@ -525,6 +707,9 @@ async function verifyCandidates(options, fetchOptions) {
     },
     onCheckpoint: (current) => writeCacheFile(cachePath, current),
   });
+  for (const [name, downloads] of nominated) {
+    counts.set(name, downloads);
+  }
 
   const { listed, dropped } = selectPopular({
     candidates,
@@ -550,8 +735,11 @@ async function verifyCandidates(options, fetchOptions) {
   }
 
   const header = verifiedHeader({
-    generatedAt: new Date().toISOString(),
+    generatedAt: now.toISOString(),
     candidatesFile: path.relative(REPO_ROOT, options.candidatesFile),
+    nominationsFile: path.relative(REPO_ROOT, options.nominationsFile),
+    nominationLines,
+    registry: options.registry,
     listed: names.length,
     storedNames: state.nameCount ?? 'unknown',
     updateSeq: state.updateSeq ?? 'unknown',
@@ -581,19 +769,30 @@ async function verifyCandidates(options, fetchOptions) {
   }
 }
 
-async function main() {
+// Returns the exit code. The clock, the network and the output streams are
+// parameters so a test can run a whole mode without any of the three.
+export async function main(argv, deps = {}) {
+  const {
+    now = () => new Date(),
+    fetchImpl,
+    stdout = (text) => process.stdout.write(text),
+    stderr = (text) => process.stderr.write(text),
+  } = deps;
   let options;
   try {
-    options = parseArgs(process.argv.slice(2));
+    options = parseArgs(argv);
   } catch (err) {
-    process.stderr.write(`refresh-top-list: ${err.message}\n${USAGE}`);
-    process.exitCode = 1;
-    return;
+    stderr(`refresh-top-list: ${err.message}\n${USAGE}`);
+    return 1;
   }
   if (options.help) {
-    process.stdout.write(USAGE);
-    return;
+    stdout(USAGE);
+    return 0;
   }
+
+  // Progress goes to the stream this was handed, which a real run leaves as
+  // the process's own stderr.
+  const log = (message) => stderr(`${message}\n`);
 
   // attempts, timeoutMs and userAgent are passed explicitly: fetchJson now
   // comes from the built core, whose own defaults are tuned tight for a
@@ -604,6 +803,7 @@ async function main() {
     attempts: options.attempts,
     timeoutMs: 120_000,
     userAgent: USER_AGENT,
+    ...(fetchImpl === undefined ? {} : { fetchImpl }),
     onRetry: ({ attempt, delayMs, reason }) => {
       if (attempt >= 3) {
         log(`  retry ${attempt} in ${delayMs}ms: ${reason}`);
@@ -611,15 +811,45 @@ async function main() {
     },
   };
 
+  if (options.checkNominations) {
+    return await reportNominations(options, fetchOptions, now(), stdout);
+  }
+  let nominations = null;
+  if (options.verify) {
+    nominations = await gateNominations(options, fetchOptions, now(), log);
+    if (nominations.refused.length > 0) {
+      stderr(refusedNominationsMessage(options, nominations));
+      return 1;
+    }
+  }
   if (options.candidates) {
-    await gatherCandidates(options, fetchOptions);
+    await gatherCandidates(options, fetchOptions, log);
   }
   if (options.verify) {
-    await verifyCandidates(options, fetchOptions);
+    await verifyCandidates(options, fetchOptions, now(), nominations, log);
+  }
+  return 0;
+}
+
+function isMainModule() {
+  if (process.argv[1] === undefined) {
+    return false;
+  }
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
   }
 }
 
-main().catch((err) => {
-  process.stderr.write(`refresh-top-list: ${err?.stack ?? String(err)}\n`);
-  process.exitCode = 1;
-});
+if (isMainModule()) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      process.stderr.write(`refresh-top-list: ${err?.stack ?? String(err)}\n`);
+      process.exitCode = 1;
+    }
+  );
+}

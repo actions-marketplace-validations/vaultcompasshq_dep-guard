@@ -1,6 +1,8 @@
 import { parse as parseYaml, Composer, Parser, type Document } from 'yaml';
+import { quoted } from '../quoting.js';
+import { withoutByteOrderMark } from '../text.js';
 import { DepGuardError, type Diagnostic } from '../types.js';
-import type { LockEntry, ParsedLockfile } from './types.js';
+import type { LockEntry, ParsedLockfile, PnpmSkippedEntry } from './types.js';
 import type { ParsedManifest } from '../manifest.js';
 
 const WORKSPACE_YAML_LABEL = 'pnpm-workspace.yaml';
@@ -29,7 +31,7 @@ function isStringArray(value: unknown): value is string[] {
 
 function parseYamlDocument(path: string, content: string): unknown {
   try {
-    return parseYaml(content);
+    return parseYaml(withoutByteOrderMark(content));
   } catch {
     throw new DepGuardError(`${path}: not valid YAML`, 'lockfile-parse');
   }
@@ -74,7 +76,10 @@ function parseYamlDocument(path: string, content: string): unknown {
 // rethrown.
 const MAX_LOCKFILE_DOCUMENTS = 4;
 
-function parseYamlStream(path: string, content: string): unknown[] {
+function parseYamlStream(
+  path: string,
+  content: string
+): { values: unknown[]; ranges: Array<[number, number] | null> } {
   const documents: Document[] = [];
   try {
     const composer = new Composer();
@@ -101,17 +106,22 @@ function parseYamlStream(path: string, content: string): unknown[] {
     throw new DepGuardError(`${path}: not valid YAML`, 'lockfile-parse');
   }
   const values: unknown[] = [];
+  // Where each document sits in the file, so everything outside the one
+  // that is read can be compared byte for byte with the other side.
+  const ranges: Array<[number, number] | null> = [];
   for (const document of documents) {
     if (document.errors.length > 0) {
       throw new DepGuardError(`${path}: not valid YAML`, 'lockfile-parse');
     }
     values.push(document.toJS());
+    const range = document.range;
+    ranges.push(range === undefined ? null : [range[0], range[2]]);
   }
   // An empty stream (an empty or comment-only file) yields no documents at
   // all. parse() returns null for the same input, and the caller's
   // "not a YAML mapping" throw is what handled that before, so one null
   // document keeps that path exactly as it was.
-  return values.length === 0 ? [null] : values;
+  return values.length === 0 ? { values: [null], ranges: [null] } : { values, ranges };
 }
 
 // The importer sections that mean "a real project declared a dependency
@@ -170,13 +180,10 @@ function isSelfManagementDocument(document: Record<string, unknown>): boolean {
 //     ambiguity. Guessing here would mean scanning part of a dependency
 //     tree and reporting the result as if it were the whole one.
 //
-// The self-management document's own packages are deliberately NOT
-// scanned, and the caller says so in a diagnostic. They are real installed
-// dependencies and reading them would be a coverage improvement, but it is
-// a coverage improvement -- new findings on packages no previous release
-// looked at -- and this fix ships in a patch, which fixes wrong verdicts
-// and never adds coverage. The diagnostic is what keeps the omission from
-// reading as a clean scan of the whole file.
+// The selected document is the project lockfile the manifest walk reads.
+// The self-management document, and any other document shaped like a
+// lockfile, is read as well, into a lockfile of its own (see
+// parsePnpmLockfile).
 function selectProjectDocument(
   path: string,
   documents: Record<string, unknown>[]
@@ -235,7 +242,9 @@ function selectProjectDocument(
 // identity, so no further resolution is needed. delta.ts's delta step
 // attaches lock entries to a ManifestDep by trying ManifestDep.name
 // first, then registryName, precisely because npm and pnpm lockfiles key
-// their entries differently.
+// their entries differently. The one exception is a key that names no
+// package at all (a pre-v9 git or tarball key, see readPackages), which is
+// stored under the name its entry records.
 //
 // Splitting on the last "@" is unambiguous for
 // ordinary semver versions, but a git/URL-resolved dependency's key can
@@ -245,7 +254,21 @@ function selectProjectDocument(
 // a garbage name ("mypkg@git+ssh://git"). The caller validates the
 // extracted name against PNPM_NAME_GRAMMAR and skips the entry (with a
 // diagnostic) when that happens, rather than silently mis-keying it.
+// lockfileVersion 5.x writes "/name/version" and "/@scope/name/version",
+// with any peer set appended to the version after an underscore
+// ("/react-dom/17.0.2_react@17.0.2"). The version segment has to start with
+// a digit, which keeps a v6 key ("/name@1.0.0", "/@scope/name@1.0.0") from
+// ever reading this way.
+const V5_PACKAGE_KEY = /^\/(@[^/@]+\/[^/@]+|[^/@][^/@]*)\/([0-9][^/]*)$/;
+
 function parsePackageKey(key: string): { name: string; version: string } | undefined {
+  if (!key.includes('(')) {
+    const v5 = V5_PACKAGE_KEY.exec(key);
+    if (v5 !== null) {
+      const version = v5[2].split('_')[0];
+      return version === '' ? undefined : { name: v5[1], version };
+    }
+  }
   let rest = key.startsWith('/') ? key.slice(1) : key;
   const parenIdx = rest.indexOf('(');
   if (parenIdx !== -1) {
@@ -256,6 +279,17 @@ function parsePackageKey(key: string): { name: string; version: string } | undef
   // "@", so this is unambiguous. An "@" at index 0 is the scope marker,
   // not a separator, and is excluded via atIndex > 0 (mirrors
   // manifest.ts#parseAliasTarget's scope-aware split).
+  //
+  // A URL-shaped version ("name@git+ssh://git@host/o/r.git#sha") is the
+  // exception, and it is recognised first: the version is everything after
+  // the FIRST "@" that is followed by a "scheme://", because the URL's own
+  // userinfo "@" would otherwise be taken for the separator. Skipping such a
+  // key with a diagnostic, as this once did, left a newly added git
+  // dependency in a pnpm lockfile unread.
+  const urlVersion = /^(@?[^@]+)@([a-zA-Z][a-zA-Z0-9+.-]*:\/\/.+)$/.exec(rest);
+  if (urlVersion !== null) {
+    return { name: urlVersion[1], version: urlVersion[2] };
+  }
   const atIndex = rest.lastIndexOf('@');
   if (atIndex <= 0) {
     return undefined;
@@ -268,15 +302,100 @@ function parsePackageKey(key: string): { name: string; version: string } | undef
   return { name, version };
 }
 
+// semver's strict "valid" grammar (the FULL pattern), which pnpm 8's
+// dependency-path parse uses to decide whether a key carries a version.
+const SEMVER_VALID =
+  /^v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+// pnpm 8 dependency-path indexOfPeersSuffix: where a trailing "(...)" peer
+// suffix starts, or -1.
+function indexOfPeersSuffix(depPath: string): number {
+  if (!depPath.endsWith(')')) {
+    return -1;
+  }
+  let open = 1;
+  for (let i = depPath.length - 2; i >= 0; i -= 1) {
+    if (depPath[i] === '(') {
+      open -= 1;
+    } else if (depPath[i] === ')') {
+      open += 1;
+    } else if (open === 0) {
+      return i + 1;
+    }
+  }
+  return -1;
+}
+
+// A key below lockfile v9 that does not start with "/", read the way pnpm 8
+// reads it. pnpm 8 keeps the registry host in front of a package that came
+// from a registry other than the configured one ("registry.npmjs.org/
+// is-positive/3.1.0" in v5, "registry.npmjs.org/is-positive@3.1.0" in v6).
+// On reading a v6 lockfile it first turns "host/name@version" back into
+// "host/name/version" (lockfile/lockfile-file/src/experiments/
+// inlineSpecifiersLockfileConverters.ts, convertLockfileV6DepPathToV5DepPath),
+// then dependency-path parse drops the first segment as the host and takes
+// the name (one segment, or two for a scope) and a version that semver calls
+// valid, after a "(...)" or "_..." peer suffix (packages/dependency-path/
+// src/index.ts, parse; both at pnpm 8.15.9). Such an entry is a registry
+// install of that name and version: with no tarball, pnpm fetches it from
+// the configured registry by that name (pkgSnapshotToResolution, getTarball).
+// A git or tarball key ("github.com/<owner>/<repo>/<commit>") has no valid
+// version there and is undefined here too.
+function parseHostPrefixedKey(key: string, major: number): { name: string; version: string } | undefined {
+  if (key.startsWith('/') || key.startsWith('file:')) {
+    return undefined;
+  }
+  let depPath = key;
+  if (major === 6 && depPath.includes('@', 2)) {
+    const index = depPath.indexOf('@', depPath.indexOf('/@') + 2);
+    if (index === -1) {
+      return undefined;
+    }
+    if (!(depPath.includes('(') && index > indexOfPeersSuffix(depPath))) {
+      depPath = `${depPath.slice(0, index)}/${depPath.slice(index + 1)}`;
+    }
+  }
+  const parts = depPath.split('/');
+  parts.shift();
+  if (parts.length === 0 || parts[0] === '') {
+    return undefined;
+  }
+  const name = parts[0].startsWith('@') ? (parts.length > 1 ? `${parts.shift()}/${parts.shift()}` : undefined) : parts.shift();
+  let version = parts.join('/');
+  if (name === undefined || version === '') {
+    return undefined;
+  }
+  if (version.includes('(') && version.endsWith(')')) {
+    version = version.slice(0, version.indexOf('('));
+  } else if (version.includes('_')) {
+    version = version.slice(0, version.indexOf('_'));
+  }
+  return SEMVER_VALID.test(version) ? { name, version } : undefined;
+}
+
 // pnpm writes a real "version" field on the packages
 // entry itself for git/URL-resolved dependencies, where the key-derived
 // version (whatever followed the last "@") is actually a URL fragment,
 // not a version. A string-typed value.version is authoritative when
 // present; the key-derived version remains the fallback for entries that
 // don't carry one (the normal case).
-function entryFromPackageValue(value: Record<string, unknown>, keyVersion: string): LockEntry {
+function entryFromPackageValue(value: Record<string, unknown>, keyVersion: string | undefined): LockEntry {
   const version = typeof value.version === 'string' ? value.version : keyVersion;
-  const entry: LockEntry = { version };
+  const entry: LockEntry = version === undefined ? {} : { version };
+  // The key's own version, when the entry records a different one. pnpm 8
+  // and 9 build the tarball URL of an entry with no tarball from the key, so
+  // that is the version they fetch (pkgSnapshotToResolution, getTarball);
+  // pnpm 10 fetches the recorded one. The deny list judges both.
+  if (keyVersion !== undefined && version !== keyVersion) {
+    entry.keyVersion = keyVersion;
+  }
+  // The entry's own "name" field, verbatim, at every lockfile version. Read
+  // by the deny list only, as one more name to match: it never decides what
+  // pnpm fetches, which is the key's name (pnpmSnapshotName below is the
+  // separate, narrower field that picks a registry before v9).
+  if (typeof value.name === 'string' && value.name !== '') {
+    entry.pnpmNameField = value.name;
+  }
   const resolution = value.resolution;
   if (isPlainObject(resolution)) {
     if (typeof resolution.tarball === 'string') {
@@ -285,10 +404,35 @@ function entryFromPackageValue(value: Record<string, unknown>, keyVersion: strin
     if (typeof resolution.integrity === 'string') {
       entry.integrity = resolution.integrity;
     }
+    // A git resolution carries no tarball and no hash:
+    // {type: git, repo: <url>, commit: <sha>}. Left unread, a git-sourced
+    // package was indistinguishable from a bare one and no source signal
+    // could ever fire on it. It is recorded in the spelling npm writes for
+    // the same source (git+<url>#<commit>), so the one resolution parser
+    // classifies it as git. An scp-style repo ("git@host:o/r.git") has no
+    // scheme and is the same ssh source, spelled git+ssh://git@host/o/r.git.
+    // A repo that is neither is left unrecorded rather than invented into a
+    // URL nothing could parse.
+    if (entry.resolvedUrl === undefined && resolution.type === 'git' && typeof resolution.repo === 'string') {
+      const scp = /^([^@\s/:]+)@([^:\s/]+):(?!\/)(.+)$/.exec(resolution.repo);
+      const repo = resolution.repo.includes('://')
+        ? /^(?:git\+|git:|ssh:)/.test(resolution.repo)
+          ? resolution.repo
+          : `git+${resolution.repo}`
+        : scp !== null
+          ? `git+ssh://${scp[1]}@${scp[2]}/${scp[3]}`
+          : null;
+      if (repo !== null) {
+        entry.resolvedUrl = typeof resolution.commit === 'string' ? `${repo}#${resolution.commit}` : repo;
+      }
+    }
   }
-  // hasInstallScript is intentionally never set here: pnpm v9 dropped that
-  // flag from the lockfile, so there is no field to read it from. See the
-  // standing pnpm-no-install-script-flag diagnostic below.
+  // Lockfile versions before 9 record "requiresBuild: true" on a package
+  // that runs a build or install script; v9 dropped the field, which is
+  // what the standing pnpm-no-install-script-flag diagnostic below is for.
+  if (value.requiresBuild === true) {
+    entry.hasInstallScript = true;
+  }
   return entry;
 }
 
@@ -305,12 +449,22 @@ function lockEntriesEqual(a: LockEntry, b: LockEntry): boolean {
     a.version === b.version &&
     a.resolvedUrl === b.resolvedUrl &&
     a.integrity === b.integrity &&
-    a.hasInstallScript === b.hasInstallScript
+    a.hasInstallScript === b.hasInstallScript &&
+    // Before v9 the name field picks the registry a tarball path is read
+    // against, so two entries that differ there are not one entry.
+    a.pnpmSnapshotName === b.pnpmSnapshotName &&
+    // Every name and version the deny list reads stays: dropping one of two
+    // entries that differ only there would drop a name or a version pnpm
+    // fetches.
+    a.pnpmNameField === b.pnpmNameField &&
+    a.keyVersion === b.keyVersion &&
+    a.pnpmRawKey === b.pnpmRawKey
   );
 }
 
-export function parsePnpmLockfile(path: string, content: string): ParsedLockfile {
-  const documents = parseYamlStream(path, content);
+export function parsePnpmLockfile(path: string, rawContent: string): ParsedLockfile {
+  const content = withoutByteOrderMark(rawContent);
+  const { values: documents, ranges } = parseYamlStream(path, content);
   // Every document in the stream has to be a mapping, not only the one
   // that gets selected: a stream carrying a scalar or a sequence document
   // is a file this parser does not understand, and understanding half of
@@ -320,91 +474,305 @@ export function parsePnpmLockfile(path: string, content: string): ParsedLockfile
       throw new DepGuardError(`${path}: lockfile is not a YAML mapping`, 'lockfile-parse');
     }
   }
-  const { document: parsed, skipped } = selectProjectDocument(
-    path,
-    documents as Record<string, unknown>[]
-  );
+  const { document: parsed } = selectProjectDocument(path, documents as Record<string, unknown>[]);
 
-  const diagnostics: Diagnostic[] = [
-    // pnpm v9 removed the per-package hasInstallScript flag from the
-    // lockfile entirely, so the install-script check has no lockfile
-    // signal to read for this format. Emitted unconditionally (not only
-    // when an install-script finding would otherwise fire) so the check
-    // can report itself skipped instead of silently going quiet and
-    // looking like a clean scan.
-    {
-      code: 'pnpm-no-install-script-flag',
-      message: `${path}: pnpm lockfiles do not record install-script metadata; the install-script check is skipped for this lockfile`,
-    },
-  ];
+  // Every other document that is shaped like a pnpm lockfile (pnpm writes
+  // one for its own managed version) is read too, into a lockfile of its
+  // own under a labelled path, so its entries go through every check.
+  // computeDelta compares it with the same labelled path on the other side
+  // when there is one, else with the first lockfile of the same format there
+  // (normally the project document). Within one side, entries of different
+  // documents are never merged. A document that is not shaped like a
+  // pnpm lockfile stays unread, and its text is kept for the downgrade rule.
+  const additionalDocuments: ParsedLockfile[] = [];
+  const readIndexes = new Set<number>([documents.indexOf(parsed)]);
+  let selfManagementCount = 0;
+  let otherCount = 0;
+  documents.forEach((document, index) => {
+    if (document === parsed || !isLockfileShaped(document as Record<string, unknown>)) {
+      return;
+    }
+    const record = document as Record<string, unknown>;
+    let label: string;
+    if (isSelfManagementDocument(record)) {
+      selfManagementCount += 1;
+      label = selfManagementCount === 1 ? 'package-manager' : `package-manager-${selfManagementCount}`;
+    } else {
+      otherCount += 1;
+      label = `document-${otherCount}`;
+    }
+    const documentPath = `${path}#${label}`;
+    const documentDiagnostics: Diagnostic[] = [];
+    const documentSkipped: PnpmSkippedEntry[] = [];
+    const documentEntries = readPackages(documentPath, record, documentDiagnostics, documentSkipped);
+    if (documentEntries === null) {
+      return;
+    }
+    readIndexes.add(index);
+    additionalDocuments.push({
+      format: 'pnpm',
+      path: documentPath,
+      entries: documentEntries,
+      diagnostics: documentDiagnostics,
+      workspaceLocalNames: new Set(),
+      documentOf: path,
+      ...(documentSkipped.length > 0 ? { skippedEntries: documentSkipped } : {}),
+    });
+  });
+  const unreadCount = documents.length - readIndexes.size;
+
+  // The bytes of the file outside every document that was read: the
+  // unread documents, in order, with the directives and separators around
+  // them. Part of what the package manager installs from, so the downgrade
+  // rule compares them with the same path on the other side (delta.ts).
+  // Recorded only when some document is unread; a read document with no
+  // recorded position makes the whole file count, which can only refuse
+  // more.
+  let unreadText: string | undefined;
+  if (unreadCount > 0) {
+    const readRanges = [...readIndexes].map((index) => ranges[index] ?? null);
+    if (readRanges.some((range) => range === null)) {
+      unreadText = content;
+    } else {
+      const sorted = (readRanges as Array<[number, number]>).sort((a, b) => a[0] - b[0]);
+      let cursor = 0;
+      unreadText = '';
+      for (const [start, end] of sorted) {
+        unreadText += `${content.slice(cursor, start)}\u0000`;
+        cursor = end;
+      }
+      unreadText += content.slice(cursor);
+    }
+  }
+  const skippedField = {
+    ...(unreadText === undefined ? {} : { unreadText }),
+    ...(additionalDocuments.length > 0 ? { additionalDocuments } : {}),
+  };
+  const skipped = unreadCount;
+
+  // pnpm v9 removed the per-package requiresBuild flag from the lockfile
+  // entirely, so the install-script check has no lockfile signal to read
+  // for that format. Emitted for every lockfile that is not provably older
+  // than v9 (not only when an install-script finding would otherwise
+  // fire) so the check can report itself skipped instead of silently going
+  // quiet and looking like a clean scan. An unreadable version gets the
+  // note too.
+  const major = Number.parseInt(String(parsed.lockfileVersion ?? ''), 10);
+  const recordsRequiresBuild = Number.isInteger(major) && major < 9;
+  const diagnostics: Diagnostic[] = recordsRequiresBuild
+    ? []
+    : [
+        {
+          code: 'pnpm-no-install-script-flag',
+          message: `${path}: pnpm lockfiles do not record install-script metadata; the install-script check is skipped for this lockfile`,
+        },
+      ];
   if (skipped > 0) {
     // Coverage the engine did not provide has to say so. The packages in
     // the documents this parser passed over are really installed, and
     // nothing else in the scan will mention them.
     //
-    // The count is every UNSELECTED document, which is not the same set as
-    // "the self-management documents": step 4 of the selection rule can
-    // pick a document on importer count alone, and then a discarded
-    // document was never classified as self-management at all. Calling the
-    // count self-management documents would name a cause the number does
-    // not support, which is the shape of misreport these diagnostics exist
-    // to avoid.
+    // The count is every document that is not shaped like a pnpm lockfile
+    // and so was not read. Every lockfile-shaped document, the selected one
+    // and the others alike, is read and is not counted here.
     diagnostics.push({
       code: 'pnpm-multi-document-lockfile',
       message:
-        `${path}: this lockfile holds ${skipped + 1} YAML documents; the project lockfile document ` +
-        `was read and ${skipped} document(s) other than the project lockfile were not scanned, so ` +
-        'any packages they install are not covered by this scan',
+        `${path}: this lockfile holds ${documents.length} YAML documents; ${skipped} document(s) that ` +
+        'are not shaped like a pnpm lockfile were not scanned, so any packages they install are not ' +
+        'covered by this scan',
     });
   }
-  const entries = new Map<string, LockEntry[]>();
-
-  const packages = parsed.packages;
-  if (packages === undefined) {
-    // Unlike npm's flat "packages" map (always present from
-    // lockfileVersion 2 on), pnpm omits the "packages" key entirely when a
-    // workspace has no external dependencies at all. That is valid-empty,
-    // not corrupt.
-    return { format: 'pnpm', path, entries, diagnostics, workspaceLocalNames: new Set() };
-  }
-  if (!isPlainObject(packages)) {
+  const skippedEntries: PnpmSkippedEntry[] = [];
+  const entries = readPackages(path, parsed, diagnostics, skippedEntries);
+  if (entries === null) {
     // A lockfile with a "packages" key that is present but not a mapping
     // -- including a dangling "packages:" line with no value, which YAML
     // parses to null, the same truncated-hand-edit shape as any other
-    // non-mapping value -- must not be treated as the
-    // valid-empty case above; that would fail open, silently disabling
-    // every lockfile-backed check. Throw instead.
+    // non-mapping value -- must not be treated as valid-empty; that would
+    // fail open, silently disabling every lockfile-backed check. Throw
+    // instead.
     throw new DepGuardError(`${path}: "packages" is present but not a mapping`, 'lockfile-parse');
+  }
+  return {
+    format: 'pnpm',
+    path,
+    entries,
+    diagnostics,
+    workspaceLocalNames: new Set(),
+    ...skippedField,
+    ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
+  };
+}
+
+// A document pnpm could have written as a lockfile: a lockfile version,
+// and importers and packages that are mappings when present.
+function isLockfileShaped(document: Record<string, unknown>): boolean {
+  const version = document.lockfileVersion;
+  return (
+    (typeof version === 'string' || typeof version === 'number') &&
+    (document.importers === undefined || isPlainObject(document.importers)) &&
+    (document.packages === undefined || isPlainObject(document.packages))
+  );
+}
+
+const DEPENDENCY_SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies'] as const;
+
+// True when every dependency the document records, in every importer and at
+// the top level (a single-project lockfile keeps its dependencies there),
+// resolves to a link: (a workspace directory, which has no packages entry).
+// Anything this cannot read as that -- a section or importer that is not a
+// mapping, a version that is not a string, any other version at all -- is
+// false, so the null-packages refusal stands for it.
+function recordsOnlyLinks(document: Record<string, unknown>): boolean {
+  const projects: unknown[] = [document];
+  if (document.importers !== undefined) {
+    if (!isPlainObject(document.importers)) {
+      return false;
+    }
+    projects.push(...Object.values(document.importers));
+  }
+  for (const project of projects) {
+    if (!isPlainObject(project)) {
+      return false;
+    }
+    for (const section of DEPENDENCY_SECTIONS) {
+      const deps = project[section];
+      if (deps === undefined) {
+        continue;
+      }
+      if (!isPlainObject(deps)) {
+        return false;
+      }
+      for (const value of Object.values(deps)) {
+        // v5 records a version string; v6 and later {specifier, version}.
+        const version = isPlainObject(value) ? value.version : value;
+        if (typeof version !== 'string' || !version.startsWith('link:')) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// The entries of one document's "packages" map, or null when "packages"
+// is present but not a mapping. A missing "packages" is valid-empty:
+// unlike npm's flat map, pnpm omits the key when there are no external
+// dependencies at all.
+// A packages entry readPackages could not read, as written: the key, and the
+// entry's own name and version when it is a mapping that has them.
+function skippedEntryOf(key: string, value: unknown): PnpmSkippedEntry {
+  const skipped: PnpmSkippedEntry = { key };
+  if (isPlainObject(value)) {
+    if (typeof value.name === 'string' && value.name !== '') {
+      skipped.name = value.name;
+    }
+    if (typeof value.version === 'string') {
+      skipped.version = value.version;
+    }
+  }
+  return skipped;
+}
+
+function readPackages(
+  path: string,
+  document: Record<string, unknown>,
+  diagnostics: Diagnostic[],
+  skipped: PnpmSkippedEntry[] = []
+): Map<string, LockEntry[]> | null {
+  const entries = new Map<string, LockEntry[]>();
+  const packages = document.packages;
+  if (packages === undefined) {
+    return entries;
+  }
+  if (packages === null && recordsOnlyLinks(document)) {
+    // A bare "packages:" (null) in a lockfile whose every recorded
+    // dependency is a link: is found in real repositories (a lockfileVersion
+    // 5.4 workspace of links only). Such a lockfile has no packages to
+    // record, so empty is the truth about it rather than a fail-open
+    // reading. With any other dependency recorded, a null map is still the
+    // truncated shape refused below.
+    return entries;
+  }
+  if (!isPlainObject(packages)) {
+    return null;
   }
 
   // Object.entries only returns own enumerable properties, so packages
   // keys named "constructor" or "__proto__" -- legal npm/pnpm package
   // names -- are handled like any other entry instead of colliding with
   // inherited Object.prototype members.
-  for (const [key, value] of Object.entries(packages)) {
-    const parsedKey = parsePackageKey(key);
-    if (parsedKey === undefined) {
-      diagnostics.push({
-        code: 'pnpm-lockfile-invalid-entry',
-        message: `${path}: packages key "${key}" could not be parsed into a name and version; skipped`,
-      });
-      continue;
+  const append = (name: string, entry: LockEntry): void => {
+    const existing = entries.get(name);
+    if (!existing) {
+      entries.set(name, [entry]);
+    } else if (!existing.some((e) => lockEntriesEqual(e, entry))) {
+      existing.push(entry);
     }
-    if (!PNPM_NAME_GRAMMAR.test(parsedKey.name)) {
-      diagnostics.push({
-        code: 'pnpm-lockfile-invalid-entry',
-        message: `${path}: packages key "${key}" did not split into a valid package name ("${parsedKey.name}"); skipped`,
-      });
+  };
+  const major = Number.parseInt(String(document.lockfileVersion ?? ''), 10);
+  const preV9 = Number.isInteger(major) && major < 9;
+  // Below v9 pnpm 8 picks the registry it fetches from by the entry's own
+  // name field when it has one (lockfile/lockfile-utils/src/
+  // nameVerFromPkgSnapshot.ts and pkgSnapshotToResolution.ts at 8.15.9),
+  // so that field is kept for resolvePnpmRelativeTarballs and for nothing
+  // else. A resolution with a "type" (git, directory) is returned unchanged
+  // there and picks no registry, so it keeps no such field.
+  const withSnapshotName = (entry: LockEntry, value: Record<string, unknown>): LockEntry =>
+    preV9 &&
+    typeof value.name === 'string' &&
+    value.name !== '' &&
+    !(isPlainObject(value.resolution) && value.resolution.type !== undefined)
+      ? { ...entry, pnpmSnapshotName: value.name }
+      : entry;
+  for (const [key, value] of Object.entries(packages)) {
+    let parsedKey = parsePackageKey(key);
+    if (preV9 && (parsedKey === undefined || !PNPM_NAME_GRAMMAR.test(parsedKey.name))) {
+      const hosted = parseHostPrefixedKey(key, major);
+      if (hosted !== undefined && PNPM_NAME_GRAMMAR.test(hosted.name)) {
+        parsedKey = hosted;
+      }
+    }
+    const unsplit =
+      parsedKey === undefined
+        ? `${path}: packages key ${quoted('lockfile-key', key)} could not be parsed into a name and version; skipped`
+        : !PNPM_NAME_GRAMMAR.test(parsedKey.name)
+          ? `${path}: packages key ${quoted('lockfile-key', key)} did not split into a valid package name (${quoted('lockfile-key', parsedKey.name)}); skipped`
+          : null;
+    if (unsplit !== null) {
+      // Lockfile versions before 9 key a git or remote-tarball dependency by
+      // where it comes from, not by name and version:
+      // "github.com/<owner>/<repo>/<commit>" for a hosted git repository,
+      // "@<host>/<path>" for a tarball URL, and the repository URL with its
+      // scheme cut off for any other git source (pnpm 8,
+      // resolving/git-resolver and resolving/tarball-resolver, the "id" each
+      // returns). pnpm installs such an entry from its resolution, and
+      // records the package's own name and version beside it. Such an entry
+      // is read from its resolution, under the name it records (the key when
+      // it records none); the skip note is for an entry nothing can be read
+      // from.
+      const carried = isPlainObject(value) ? unsplitEntry(key, value) : null;
+      if (carried === null) {
+        diagnostics.push({ code: 'pnpm-lockfile-invalid-entry', message: unsplit });
+        // Kept for the deny list, which matches what the raw entry says
+        // (its name field and the name-shaped parts of its key) even though
+        // no other rule can read it.
+        skipped.push(skippedEntryOf(key, value));
+        continue;
+      }
+      append(carried.name, { ...withSnapshotName(carried.entry, value as Record<string, unknown>), pnpmRawKey: key });
       continue;
     }
     if (!isPlainObject(value)) {
       diagnostics.push({
         code: 'pnpm-lockfile-invalid-entry',
-        message: `${path}: packages["${key}"] is not a mapping; skipped`,
+        message: `${path}: packages[${quoted('lockfile-key', key)}] is not a mapping; skipped`,
       });
+      skipped.push({ key });
       continue;
     }
-    const { name, version } = parsedKey;
+    const { name, version } = parsedKey as { name: string; version: string };
     // Multiple packages keys can resolve to the same registry name, most
     // commonly two different versions of the same package installed for
     // different peer-dependency sets. Real lockfiles hit this often
@@ -414,16 +782,106 @@ export function parsePnpmLockfile(path: string, content: string): ParsedLockfile
     // collision that resolves to an identical entry (see
     // lockEntriesEqual above) is a duplicate, not a second version, and
     // is not appended again.
-    const entry = entryFromPackageValue(value, version);
-    const existing = entries.get(name);
-    if (!existing) {
-      entries.set(name, [entry]);
-    } else if (!existing.some((e) => lockEntriesEqual(e, entry))) {
-      existing.push(entry);
-    }
+    append(name, withSnapshotName(entryFromPackageValue(value, version), value));
   }
+  return entries;
+}
 
-  return { format: 'pnpm', path, entries, diagnostics, workspaceLocalNames: new Set() };
+// The entry for a packages key that does not split into a name and version
+// (see readPackages), or null when its value says nothing about where it
+// installs from. A resolution with a tarball or a git repository is what
+// pnpm fetches, so it is read; the name is the entry's own "name" field
+// when that is a package name, else the key itself, so the entry is judged
+// under some name rather than dropped. Neither name selects the bytes: the
+// resolution does, and every source rule reads it.
+function unsplitEntry(key: string, value: Record<string, unknown>): { name: string; entry: LockEntry } | null {
+  const entry = entryFromPackageValue(value, undefined);
+  if (entry.resolvedUrl === undefined) {
+    return null;
+  }
+  const field = value.name;
+  const name = typeof field === 'string' && PNPM_NAME_GRAMMAR.test(field) ? field : key;
+  return { name, entry };
+}
+
+const DEFAULT_REGISTRY = 'https://registry.npmjs.org/';
+
+// pnpm reads a resolution.tarball that is not a full URL against the
+// registry that serves the package: the scope's registry from .npmrc when
+// the name is scoped and has one, else the default registry, with a "/"
+// appended (lockfile/lockfile-utils/src/pkgSnapshotToResolution.ts at pnpm
+// 8.15.9, lockfile/utils/src/pkgSnapshotToResolution.ts at 9.15.9 and
+// 10.29.3: `new url.URL(tarball, registry)`). The name whose scope counts is
+// the entry's own name field below v9 (pnpm 8 nameVerFromPkgSnapshot) and
+// the key's name from v9 on; the scope is everything before the first "/"
+// of a name that starts with "@", as pnpm splits it. Each entry is resolved
+// that way here, against the .npmrc of the side it was read from, which is
+// what that side's install would use, so every rule reads the URL that side
+// fetches and the source rules judge its host against the registries the
+// project names. A full URL is unchanged, as it is for pnpm, and a value
+// that does not resolve is left as written.
+export function resolvePnpmRelativeTarballs(
+  lockfile: ParsedLockfile,
+  pins: Map<string, string>,
+  defaultRegistry: string | null
+): void {
+  if (lockfile.format !== 'pnpm') {
+    return;
+  }
+  // The registry pnpm picks for a name, with a "/" appended.
+  const registryFor = (scopeName: string): string => {
+    const scope = scopeName.startsWith('@') ? scopeName.split('/')[0] : null;
+    const registry = (scope === null ? undefined : pins.get(scope)) ?? defaultRegistry ?? DEFAULT_REGISTRY;
+    const full = registry.includes('://') ? registry : `https://${registry.replace(/^\/+/, '')}`;
+    return full.endsWith('/') ? full : `${full}/`;
+  };
+  for (const [name, list] of lockfile.entries) {
+    list.forEach((entry, index) => {
+      const tarball = entry.resolvedUrl;
+      if (tarball === undefined || tarball === '') {
+        // No tarball: pnpm builds the URL from the key's name and version at
+        // the registry it picked (getTarball in pkgSnapshotToResolution,
+        // which calls get-npm-tarball-url 2.1.0: registry + name + "/-/" +
+        // the name without its scope + "-" + the version without build
+        // metadata + ".tgz"). With the key's own name picking the registry,
+        // that is the registry install every rule already judges by name,
+        // and the entry is left as it is. Below v9 the name field picks it,
+        // and where that is another registry the URL pnpm fetches is
+        // recorded, so the source rules judge its host.
+        const snapshotName = entry.pnpmSnapshotName;
+        if (snapshotName === undefined || entry.version === undefined) {
+          return;
+        }
+        const registry = registryFor(snapshotName);
+        if (registry === registryFor(name)) {
+          return;
+        }
+        const scopeless = name.startsWith('@') ? (name.split('/')[1] ?? name) : name;
+        const version = entry.version.includes('+') ? entry.version.slice(0, entry.version.indexOf('+')) : entry.version;
+        list[index] = { ...entry, resolvedUrl: `${registry}${name}/-/${scopeless}-${version}.tgz` };
+        return;
+      }
+      if (isAbsoluteUrl(tarball)) {
+        return;
+      }
+      try {
+        const resolved = new URL(tarball, registryFor(entry.pnpmSnapshotName ?? name)).toString();
+        list[index] = { ...entry, resolvedUrl: resolved };
+      } catch {
+        // Not resolvable against this registry: left as written, which the
+        // rules read as no location.
+      }
+    });
+  }
+}
+
+function isAbsoluteUrl(value: string): boolean {
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // Merges the onlyBuiltDependencies allowlist from pnpm-workspace.yaml (the

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import { checkSingle, DepGuardError, FAIL_ON_LEVELS, scan } from '@vaultcompass/dep-guard-core';
 import type { FailOn, ScanMode, ScanResult } from '@vaultcompass/dep-guard-core';
-import { renderDiagnosticLine, renderText, sanitizeText } from './output-text.js';
+import { manifestsUnread, renderDiagnosticLine, renderText, sanitizeText } from './output-text.js';
 import { renderSarif } from './output-sarif.js';
 import { HOOK_MANAGERS, initCommand } from './init.js';
 import type { HookManager } from './init.js';
@@ -70,9 +70,24 @@ const OUTPUT_FORMATS: readonly OutputFormat[] = ['text', 'json', 'sarif'];
 // with no flags at all and asserts nothing online happened.
 const ONLINE_FLAG_DESCRIPTION =
   'enable registry-backed checks: unknown-package resolution, popularity asymmetry, ' +
-  'and registered-squat detection (network required)';
+  'registered-squat detection, and minimum publish age (network required)';
 const NO_ONLINE_FLAG_DESCRIPTION =
   'force the registry-backed checks off, overriding "online": true in .dep-guard.json';
+
+// Issue #75: only matters alongside --online or "online": true -- the flag
+// (and the matching onlineBudgetMs config key the README documents) have
+// no effect at all when the online checks are off. The two defaults are
+// named here rather than left implicit, because the whole point of the
+// flag is that a repository's own workflow file gets to choose the number
+// CI runs with. That workflow file is already a pull-request-controlled
+// input the same way every other flag baked into a CI job is (the README
+// says so for the job's other flags too), so setting this one is the
+// workflow file's decision, not something dep-guard adjudicates per run.
+const ONLINE_BUDGET_MS_FLAG_DESCRIPTION =
+  'override the online checks wall-clock budget for one run, in milliseconds -- only matters ' +
+  'alongside --online or "online": true in .dep-guard.json. Defaults to 20000 (twenty ' +
+  'seconds) unless --base or --trust-base is also given on this command line, in which case ' +
+  'it defaults to 300000 (five minutes) instead';
 
 // A bad --format or --fail-on value, or an unusable combination of flags
 // (--staged with --base). Kept distinct from DepGuardError -- which only
@@ -91,6 +106,28 @@ function parseFailOn(value: string | undefined): FailOn | undefined {
     );
   }
   return value as FailOn;
+}
+
+// Issue #75. commander hands this to us as a string (or undefined, when
+// the flag was never given); undefined has to reach scan()/checkSingle()
+// unchanged so .dep-guard.json's onlineBudgetMs key (or, absent that, the
+// two run-shape defaults) gets to decide -- see core's resolveOnlineBudgetMs.
+// Digits only, and at least one of them: `Number(value)` alone would also
+// accept "" (coerces to 0), "0x10" (a hex literal, 16), and "1e3"
+// (scientific notation, 1000) as valid non-negative integers, none of which
+// is what a person typing a millisecond count on a command line means
+// (found in independent review). This regex is checked before any numeric
+// conversion runs, so none of those three ever reaches Number().
+const NON_NEGATIVE_INTEGER_LITERAL = /^\d+$/;
+
+function parseOnlineBudgetMs(value: string | undefined): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!NON_NEGATIVE_INTEGER_LITERAL.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new CliUsageError(`--online-budget-ms must be a non-negative integer (got "${value}")`);
+  }
+  return Number(value);
 }
 
 // Validated against init.ts's own list rather than a second copy of the
@@ -125,8 +162,9 @@ function parseFormat(value: string): OutputFormat {
 // other.
 const TRUST_BASE_FLAG_DESCRIPTION =
   'pull-request mode: read .dep-guard.json and the baseline from this git ref instead of ' +
-  'from the tree being judged, reporting any head-side change to them as a proposal. ' +
-  'Not the same as --base, which only decides what the change is compared against';
+  'from the tree being judged, reporting any head-side change to them as a proposal. The ' +
+  'ref is also a comparison side for the lockfile set rule. Not the same as --base, which ' +
+  'decides what the change is compared against';
 
 interface ScanCliOptions {
   staged?: boolean;
@@ -136,6 +174,7 @@ interface ScanCliOptions {
   failOn?: string;
   corpusDir?: string;
   online?: boolean;
+  onlineBudgetMs?: string;
 }
 
 interface CheckCliOptions {
@@ -143,6 +182,7 @@ interface CheckCliOptions {
   failOn?: string;
   corpusDir?: string;
   online?: boolean;
+  onlineBudgetMs?: string;
   trustBase?: string;
 }
 
@@ -186,8 +226,15 @@ function emit(result: ScanResult, format: OutputFormat): void {
     // code"), and turning one into a SARIF result to make it visible
     // would be inventing a finding for something the engine said it could
     // not judge.
-    const body = format === 'json' ? JSON.stringify(result) : renderSarif(result, pkg.version);
-    process.stdout.write(`${body}\n`);
+    //
+    // No SARIF at all for a run that left out manifests that do not parse
+    // (issue 215). An uploader sends whatever is written, exit 2 included,
+    // and code scanning would close the open alerts of the file nobody read.
+    if (format === 'json') {
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+    } else if (!manifestsUnread(result)) {
+      process.stdout.write(`${renderSarif(result, pkg.version)}\n`);
+    }
     for (const diagnostic of result.run.diagnostics) {
       process.stderr.write(`${renderDiagnosticLine(diagnostic)}\n`);
     }
@@ -202,6 +249,23 @@ function emit(result: ScanResult, format: OutputFormat): void {
 // missing: <path into this package's own internals>" -- true, and
 // fail-closed, but not actionable: nothing about it tells a user that
 // --corpus-dir is the fix.
+// A run that scanned and is still a could-not-run (exit 2 with a full
+// report, run.couldNotRun): stderr carries the same line with its code,
+// the way every other exit 2 message reads.
+function reportCouldNotRun(result: ScanResult, format: OutputFormat): void {
+  const couldNotRun = result.run.couldNotRun;
+  if (couldNotRun !== undefined) {
+    if (format === 'sarif' && manifestsUnread(result)) {
+      process.stderr.write(
+        `dep-guard: no SARIF was written, because the report would be incomplete. The judged manifests have ` +
+          `${result.findings.length} finding(s), ${result.run.blockingMatches} of them blocking at ` +
+          `fail-on=${result.run.failOn}. Rerun with --format text or --format json to see them.\n`
+      );
+    }
+    process.stderr.write(`dep-guard: ${sanitizeText(couldNotRun.message)} (${couldNotRun.code})\n`);
+  }
+}
+
 function reportError(err: unknown, corpusDirWasDefaulted = false): void {
   if (err instanceof DepGuardError) {
     if (err.code === 'corpus-missing' && corpusDirWasDefaulted) {
@@ -259,11 +323,13 @@ function buildProgram(): Command {
     .option('--corpus-dir <dir>', 'override the corpus directory')
     .option('--online', ONLINE_FLAG_DESCRIPTION)
     .option('--no-online', NO_ONLINE_FLAG_DESCRIPTION)
+    .option('--online-budget-ms <ms>', ONLINE_BUDGET_MS_FLAG_DESCRIPTION)
     .exitOverride()
     .action(async (targetPath: string, options: ScanCliOptions) => {
       try {
         const format = parseFormat(options.format);
         const failOn = parseFailOn(options.failOn);
+        const onlineBudgetMs = parseOnlineBudgetMs(options.onlineBudgetMs);
         const mode = resolveMode(options);
         const result = await scan({
           repoRoot: path.resolve(targetPath),
@@ -271,9 +337,11 @@ function buildProgram(): Command {
           corpusDir: options.corpusDir,
           failOn,
           online: options.online,
+          onlineBudgetMs,
           trustBase: options.trustBase,
         });
         emit(result, format);
+        reportCouldNotRun(result, format);
         process.exitCode = result.exitCode;
       } catch (err) {
         reportError(err, options.corpusDir === undefined);
@@ -293,20 +361,24 @@ function buildProgram(): Command {
     .option('--corpus-dir <dir>', 'override the corpus directory')
     .option('--online', ONLINE_FLAG_DESCRIPTION)
     .option('--no-online', NO_ONLINE_FLAG_DESCRIPTION)
+    .option('--online-budget-ms <ms>', ONLINE_BUDGET_MS_FLAG_DESCRIPTION)
     .exitOverride()
     .action(async (name: string, options: CheckCliOptions) => {
       try {
         const format = parseFormat(options.format);
         const failOn = parseFailOn(options.failOn);
+        const onlineBudgetMs = parseOnlineBudgetMs(options.onlineBudgetMs);
         const result = await checkSingle({
           repoRoot: process.cwd(),
           name,
           corpusDir: options.corpusDir,
           failOn,
           online: options.online,
+          onlineBudgetMs,
           trustBase: options.trustBase,
         });
         emit(result, format);
+        reportCouldNotRun(result, format);
         process.exitCode = result.exitCode;
       } catch (err) {
         reportError(err, options.corpusDir === undefined);
@@ -355,6 +427,19 @@ async function main(): Promise<void> {
     await buildProgram().parseAsync(process.argv);
   } catch (err) {
     if (err instanceof CommanderError) {
+      // scan and check spell JSON output "--format json"; only init has a
+      // --json flag. commander has already printed "unknown option", so
+      // add the flag that does exist rather than leave the reader guessing.
+      // Only for scan and check: init has no --format, and the program
+      // itself takes no option before the subcommand name.
+      const subcommand = process.argv.slice(2).find((arg) => !arg.startsWith('-'));
+      if (
+        err.code === 'commander.unknownOption' &&
+        (subcommand === 'scan' || subcommand === 'check') &&
+        /'--json(=[^']*)?'/.test(err.message)
+      ) {
+        process.stderr.write('dep-guard: for JSON output use --format json\n');
+      }
       process.exitCode = err.exitCode === 0 ? 0 : 2;
       return;
     }

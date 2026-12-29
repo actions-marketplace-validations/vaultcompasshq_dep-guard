@@ -1,3 +1,4 @@
+import { baselineAccepts } from '../src/baseline.js';
 import { fingerprintFinding } from '../src/fingerprint.js';
 import type { Finding } from '../src/types.js';
 
@@ -143,5 +144,60 @@ describe('fingerprintFinding', () => {
     const detailsNoSignal = makeFinding({ details: { specifier: '1.0.0' } });
 
     expect(fingerprintFinding(noDetails)).toBe(fingerprintFinding(detailsNoSignal));
+  });
+});
+
+// Issue 216 moved the git and url sources a manifest declares from
+// lockfile-tamper to non-registry-source. The rule id is hashed, so without a
+// second lookup every one of those findings a repository had accepted would
+// come back. The lookup asks for the fingerprint the SAME finding had before,
+// and for nothing else.
+describe('baselineAccepts', () => {
+  const source = (overrides: Partial<RawFinding> = {}): RawFinding =>
+    makeFinding({
+      ruleId: 'non-registry-source',
+      packageName: 'dep',
+      manifestPath: 'package.json',
+      details: { signal: 'git-source:git.example.test' },
+      ...overrides,
+    });
+  const asLockfileTamper = (finding: RawFinding): string => fingerprintFinding({ ...finding, ruleId: 'lockfile-tamper' });
+
+  test('an entry recorded under lockfile-tamper accepts the same finding under non-registry-source', () => {
+    expect(baselineAccepts(new Set([asLockfileTamper(source())]), source())).toBe(true);
+  });
+
+  test('an entry recorded under non-registry-source accepts it too, and the two fingerprints differ', () => {
+    expect(baselineAccepts(new Set([fingerprintFinding(source())]), source())).toBe(true);
+    expect(fingerprintFinding(source())).not.toBe(asLockfileTamper(source()));
+  });
+
+  test.each([
+    ['another package', { packageName: 'other' }],
+    ['another manifest', { manifestPath: 'packages/app/package.json' }],
+    ['another host', { details: { signal: 'git-source:evil.example.test' } }],
+    ['a url source on the same host', { details: { signal: 'url-source:git.example.test' } }],
+    ['a source with no host in its text', { details: { signal: 'git-source' } }],
+  ] as Array<[string, Partial<RawFinding>]>)('an old entry for one source does not accept %s', (_label, overrides) => {
+    expect(baselineAccepts(new Set([asLockfileTamper(source())]), source(overrides))).toBe(false);
+  });
+
+  test('old entries for the other signals of the same package and manifest do not accept a source', () => {
+    const others = ['', 'git-source', 'url-source', 'integrity-removed', 'integrity-changed', 'ambiguous-critical'].map(
+      (signal) => asLockfileTamper(source({ details: { signal } }))
+    );
+    expect(baselineAccepts(new Set(others), source())).toBe(false);
+  });
+
+  test('the match is one way: a non-registry-source entry never accepts a lockfile-tamper finding', () => {
+    const fromLockfile = source({ ruleId: 'lockfile-tamper' });
+    expect(baselineAccepts(new Set([fingerprintFinding(source())]), fromLockfile)).toBe(false);
+  });
+
+  test('no other rule gets a second lookup', () => {
+    for (const ruleId of ['unknown-package', 'typosquat', 'install-script', 'version-hygiene'] as const) {
+      const finding = source({ ruleId });
+      expect([ruleId, baselineAccepts(new Set([asLockfileTamper(finding)]), finding)]).toEqual([ruleId, false]);
+    }
   });
 });

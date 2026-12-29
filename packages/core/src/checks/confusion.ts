@@ -1,5 +1,7 @@
+import { npmScopeKind, quoted, quotedNpmName } from '../quoting.js';
 import type { Finding } from '../types.js';
 import { allowClears, isInternalName } from './allow.js';
+import { aliasedByClause } from './candidates.js';
 import type { Check, CheckContext } from './types.js';
 
 // Dependency confusion: a scoped package resolving from somewhere other
@@ -28,7 +30,12 @@ import type { Check, CheckContext } from './types.js';
 // this file is the one that owns them, so that combination would produce
 // zero findings anywhere.
 
-function scopeOf(name: string): string | null {
+// Exported for online/publish-age.ts's private-registry-leak guard, which
+// needs the identical "does this name have a scope" answer confusion.ts's
+// own pin-mismatch rule uses -- a second copy of scope parsing is exactly
+// the kind of drift this codebase's checks/allow.ts module comment warns
+// every check away from.
+export function scopeOf(name: string): string | null {
   if (!name.startsWith('@')) {
     return null;
   }
@@ -109,10 +116,10 @@ const UNPARSEABLE_PIN_CODE = 'npmrc-pin-unparseable';
 // that resolved to registry.npmjs.org would pass unreported with no trace
 // of why. The scope is named so the gap is visible; the pin value itself
 // never is, credential-adjacent even after its own stripping.
-function noteUnparseablePin(ctx: CheckContext, scope: string): void {
+function noteUnparseablePin(ctx: CheckContext, quotedScope: string): void {
   const diagnostic = {
     code: UNPARSEABLE_PIN_CODE,
-    message: `scope "${scope}" has an npmrc registry pin that could not be parsed as a URL; dependency-confusion rule 1 was skipped for it`,
+    message: `scope ${quotedScope} has an npmrc registry pin that could not be parsed as a URL; dependency-confusion rule 1 was skipped for it`,
   };
   for (const existing of ctx.diagnostics) {
     if (existing.code === diagnostic.code && existing.message === diagnostic.message) {
@@ -145,8 +152,9 @@ function pinMismatch(
     return null;
   }
   const pinHost = hostOf(pin);
+  const quotedScope = quoted(npmScopeKind(ctx.delta, registryName), scope);
   if (pinHost === null) {
-    noteUnparseablePin(ctx, scope);
+    noteUnparseablePin(ctx, quotedScope);
     return null;
   }
   if (resolvedUrl === undefined) {
@@ -161,8 +169,8 @@ function pinMismatch(
     severity: 'high',
     packageName: registryName,
     message:
-      `"${registryName}"${via} is pinned to registry host "${pinHost}" for scope "${scope}" ` +
-      `but resolved from host "${resolvedHost}" instead.`,
+      `${quotedNpmName(ctx.delta, registryName)}${via} is pinned to registry host "${pinHost}" for scope ${quotedScope} ` +
+      `but resolved from host ${quoted('origin', resolvedHost)} instead.`,
     // The host it actually resolved from is part of the signal, not
     // merely a detail beside it. A baseline entry records a fact a user
     // accepted -- "this dependency came from the wrong place" is a
@@ -209,7 +217,7 @@ export const confusionCheck: Check = (ctx) => {
     // as true of a changed registry dependency (a resolution repointed
     // with no manifest change at all) as of an added one, so it runs on
     // every admitted protocol at any kind.
-    const via = change.protocol === 'alias' ? ` (aliased by dependency "${change.name}")` : '';
+    const via = aliasedByClause(change);
 
     // Rule 1: a scope pinned to a private registry resolved somewhere
     // else. The pin value itself never reaches a finding or a diagnostic
@@ -247,7 +255,7 @@ export const confusionCheck: Check = (ctx) => {
         ruleId: 'dependency-confusion',
         severity: 'high',
         packageName: registryName,
-        message: `"${registryName}"${via} matches a configured internal scope or prefix but resolves as a public registry dependency.`,
+        message: `${quotedNpmName(delta, registryName)}${via} matches a configured internal scope or prefix but resolves as a public registry dependency.`,
         manifestPath: change.manifestPath,
         details: { signal: 'internal-name' },
       });

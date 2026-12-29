@@ -34,7 +34,16 @@
 // core this same relative-path way) after "exports" was added: unaffected.
 export { checkSingle, scan, CHECK_SINGLE_DIAGNOSTIC_CODE } from './scan.js';
 export type { ScanResult, TrustBaseReport } from './scan.js';
-export type { ScanMode } from './git-source.js';
+// run.ecosystems' shape, for the CLI's names: line and any JSON consumer.
+export type {
+  EcosystemsSummary,
+  GoEcosystemSummary,
+  NpmEcosystemSummary,
+  NpmLockfileState,
+  PypiEcosystemSummary,
+  PypiNotChecked,
+} from './ecosystems.js';
+export type { ManifestCounts, ScanMode } from './git-source.js';
 // Pull-request mode's public types. The CLI renders a proposal list and a
 // shape change, and a consumer reading trustBase out of the JSON should
 // get a named union rather than four string literals it has to rediscover
@@ -51,5 +60,18 @@ export type { ResolvedConfig } from './config.js';
 // scripts/tests/core-package-files.test.mjs's exports-map assertions
 // together with any change to package.json's own "exports" field.
 export { isBlocking } from './gate.js';
+// The one definition of the characters a report strips, for the CLI's text
+// renderer. Widening "exports" this way is backward compatible; see the note
+// at the top of this file.
+export { sanitizeText } from './text.js';
+// How the text report prints a finding's package name: the rule its message
+// prints the name under.
+export { shownPackageName } from './quoting.js';
+// What the CLI's text report says about blocking findings under test and
+// fixture paths. The counts are run.testPathFindings and run.blockingMatches;
+// the exclusions are not a field of ScanResult, so the JSON does not carry
+// them.
+export { testPathReport } from './test-paths.js';
+export type { TestPathCounts, TestPathExclusions, TestPathReport } from './test-paths.js';
 export { DepGuardError } from './types.js';
 export type { Diagnostic, FailOn, Finding, RuleId, Severity } from './types.js';

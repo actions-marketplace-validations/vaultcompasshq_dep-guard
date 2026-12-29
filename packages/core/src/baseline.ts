@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { DepGuardError } from './types.js';
+import { fingerprintFinding } from './fingerprint.js';
+import { isManifestDeclaredSource } from './source-rules.js';
+import { withoutByteOrderMark } from './text.js';
+import { DepGuardError, type Finding } from './types.js';
 
 // .dep-guard.baseline.json holds the fingerprints of findings a human has
 // already reviewed and accepted. It is read the same way config.ts reads
@@ -62,7 +65,7 @@ export function loadBaseline(repoRoot: string): Set<string> {
 export function parseBaseline(content: string, label: string): Set<string> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = JSON.parse(withoutByteOrderMark(content));
   } catch {
     throw new DepGuardError(`${label}: not valid JSON`, 'baseline-invalid');
   }
@@ -87,4 +90,28 @@ export function parseBaseline(content: string, label: string): Set<string> {
   }
 
   return new Set(parsed.fingerprints);
+}
+
+/**
+ * True when `baseline` accepts `finding`.
+ *
+ * A git or url source a manifest declares was reported as lockfile-tamper
+ * until issue 216 gave it a rule of its own. The rule id is hashed, so an
+ * entry recorded before that names another fingerprint. For such a finding,
+ * and for no other, the fingerprint the same finding had under the old id is
+ * looked up as well: same package name, same manifest, same signal. It is one
+ * way, so an entry recorded under the new id never accepts a lockfile-tamper
+ * finding, and it accepts nothing the old entry did not already accept.
+ *
+ * Both lookups read the one set the caller loaded, which on a trust-base run
+ * is the base ref's. Remove the second one at 1.0.0.
+ */
+export function baselineAccepts(baseline: ReadonlySet<string>, finding: Omit<Finding, 'fingerprint'>): boolean {
+  if (baseline.has(fingerprintFinding(finding))) {
+    return true;
+  }
+  return (
+    isManifestDeclaredSource(finding) &&
+    baseline.has(fingerprintFinding({ ...finding, ruleId: 'lockfile-tamper' }))
+  );
 }

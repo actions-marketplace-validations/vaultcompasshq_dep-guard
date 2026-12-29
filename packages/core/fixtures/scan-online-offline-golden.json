@@ -30,37 +30,98 @@
     },
     {
       "ruleId": "typosquat",
-      "severity": "low",
+      "severity": "medium",
       "packageName": "raect",
-      "message": "\"raect\" transposes two characters of \"react\" (rank 1). Confirm the name is the package you meant to install.",
+      "message": "\"raect\" transposes two characters of \"react\" (rank 1). That is one slipped keystroke from one of the 500 most downloaded names, so it is reported at medium. Confirm the name is the package you meant to install.",
       "manifestPath": "package.json",
       "details": {
         "matchedBy": "character-transposition",
         "target": "react",
         "targetRank": 1,
         "specifier": "^1.0.0",
-        "depType": "dependencies"
+        "depType": "dependencies",
+        "slip": "transposition"
       },
       "fingerprint": "5d79d445d06b04bf82d3ad74229af0528269b7c008a8535b33bf4b2d90cc7d41"
     }
   ],
   "suppressed": 0,
   "ignored": 0,
+  "ignoreKept": 0,
+  "ignoreRuleApplied": true,
   "allowed": 0,
   "allowedNames": [],
   "run": {
     "mode": "base",
     "failOn": "medium",
-    "blockingMatches": 2,
+    "blockingMatches": 3,
     "durationMs": 0,
     "corpusBuiltAt": "2026-08-01",
     "lockfileFormat": "none",
+    "manifests": {
+      "found": 1,
+      "judged": 1,
+      "ignored": 0,
+      "notJudged": {
+        "count": 0,
+        "paths": []
+      }
+    },
     "diagnostics": [
       {
         "code": "lockfile-missing",
-        "message": "no lockfile was found, so the lockfile-tamper and install-script checks had nothing to read and were skipped; the manifest-level checks still ran"
+        "message": "no npm or pnpm lockfile was found, so the lockfile-tamper and install-script checks had nothing to read and were skipped; the manifest-level checks still ran"
       }
-    ]
+    ],
+    "online": {
+      "enabled": false,
+      "budgetMs": 0,
+      "lookupsAttempted": 0,
+      "cacheHits": 0,
+      "lookupsSkippedByDeadline": 0,
+      "deadlineExceeded": false
+    },
+    "ecosystems": {
+      "npm": {
+        "manifests": 1,
+        "candidates": 2,
+        "checked": 2,
+        "notChecked": { "privateScope": 0 },
+        "lockfile": "missing",
+        "notParsed": 0
+      },
+      "pypi": {
+        "manifests": 0,
+        "lockfiles": 0,
+        "candidates": 0,
+        "existenceChecked": 0,
+        "resemblanceChecked": 0,
+        "notChecked": {
+          "offline": 0,
+          "budget": 0,
+          "unreachable": 0,
+          "privateIndex": 0,
+          "internal": 0,
+          "localName": 0,
+          "lockfileUnreadable": 0
+        },
+        "excluded": {
+          "url": 0,
+          "vcs": 0,
+          "path": 0,
+          "editable": 0,
+          "constraint": 0,
+          "self": 0,
+          "invalidName": 0,
+          "unrecognised": 0
+        },
+        "requirements": 0,
+        "pinned": 0,
+        "notParsed": 0
+      },
+      "go": { "files": 0 }
+    },
+    "testPathFindings": { "blocking": 0 }
   },
   "exitCode": 1
 }

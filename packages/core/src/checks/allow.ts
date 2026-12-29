@@ -11,7 +11,10 @@
 // quiet off switch. config.ts refuses the same shape in ignorePaths, one
 // key over, for the same reason.
 //
-// The one rule allow does NOT cover is lockfile-tamper.
+// The rules allow does NOT cover, beside the deny list, are the two about
+// where the bytes come from: lockfile-tamper and non-registry-source
+// (source-rules.ts, isSourceOfBytesFinding). Both are raised by
+// checks/tamper.ts, which never reads this file.
 // What an allow entry expresses is knowledge of a PACKAGE: that this name
 // is one the project means to depend on. Where its bytes are fetched from
 // is not a property of the package -- it is a property of the resolution,
@@ -24,6 +27,7 @@
 // package.json key or an npm: alias target, so nothing here indexes an
 // object with that name.
 
+import { normalizePypiName } from '../python-names.js';
 import type { CheckContext } from './types.js';
 
 const SCOPE_SUFFIX = '/*';
@@ -49,6 +53,62 @@ export function allowClears(ctx: CheckContext, name: string): boolean {
   if (isAllowed(name, ctx.config.allow)) {
     ctx.allowed.push(name);
     return true;
+  }
+  return false;
+}
+
+// Python entries carry this prefix, in `allow` and in `internalPrefixes`.
+// Existing lists were written and reviewed about npm names, and silently
+// extending what a reviewed entry means to a second ecosystem would be a
+// change of meaning nobody reviewed, so a bare entry stays npm-only and a
+// Python name is matched only against a "pypi:" entry, both sides in their
+// PEP 503 normalised form.
+export const PYPI_ENTRY_PREFIX = 'pypi:';
+
+/**
+ * True when the normalised Python name `name` is covered by a "pypi:"
+ * allow entry, and -- when it is -- records "pypi:<name>" in the
+ * context's `allowed` sink, as allowClears does for an npm name.
+ */
+export function pypiAllowClears(ctx: CheckContext, name: string): boolean {
+  if (isPypiAllowed(name, ctx.config.allow)) {
+    ctx.allowed.push(`${PYPI_ENTRY_PREFIX}${name}`);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The same match as pypiAllowClears, recording nothing: for a caller that
+ * asks whether an entry covers a name without clearing a finding.
+ */
+export function isPypiAllowed(name: string, allow: readonly string[]): boolean {
+  for (const entry of allow) {
+    if (!entry.startsWith(PYPI_ENTRY_PREFIX)) {
+      continue;
+    }
+    const allowed = normalizePypiName(entry.slice(PYPI_ENTRY_PREFIX.length).trim());
+    if (allowed.length > 0 && allowed === name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when the normalised Python name `name` carries one of the
+ * configured "pypi:" internal prefixes ("pypi:acme-" covers "acme-utils",
+ * and so "Acme_Utils"). A bare entry never matches a Python name.
+ */
+export function isPypiInternalName(name: string, internalPrefixes: readonly string[]): boolean {
+  for (const entry of internalPrefixes) {
+    if (!entry.startsWith(PYPI_ENTRY_PREFIX)) {
+      continue;
+    }
+    const prefix = normalizePypiName(entry.slice(PYPI_ENTRY_PREFIX.length).trim());
+    if (prefix.length > 0 && name.length > prefix.length && name.startsWith(prefix)) {
+      return true;
+    }
   }
   return false;
 }

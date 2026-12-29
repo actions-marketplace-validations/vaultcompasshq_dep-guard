@@ -9,7 +9,7 @@ inputs:
   version:
     description: |
       The exact version of `@vaultcompass/dep-guard` to install, such as
-      `0.7.0`. Validated against `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`,
+      `0.10.1`. Validated against `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`,
       and the default is the SCANNER version this action tag shipped with,
       which is not always the same number as the tag: an action-only release
       moves the tag and leaves the scanner where it is.
@@ -39,7 +39,7 @@ inputs:
       request is not the place to widen a pattern for the convenience of
       testing one.
     required: false
-    default: 0.7.0
+    default: 0.23.1
   path:
     description: |
       Path to scan, relative to the workspace root. Must be 1..256 characters
@@ -54,8 +54,9 @@ inputs:
   online:
     description: |
       Set to `true` to enable the registry-backed checks (unknown-package
-      resolution, popularity asymmetry, registered-squat). Requires network
-      access from the runner. Closed enum: `true` or `false`.
+      resolution, popularity asymmetry, registered-squat, publish age).
+      Requires network access from the runner. Closed enum: `true` or
+      `false`.
     required: false
     default: 'false'
   fail-on:
@@ -73,6 +74,9 @@ inputs:
       ref instead of from the tree it is judging, so a pull request cannot
       turn the gate off in the same commit that carries what the gate exists
       to catch. A head-side change to any of them is reported and ignored.
+      The ref is also a comparison side for the lockfile set rule: the
+      head may not lose lockfile coverage or gain unread lockfile bytes
+      against it either.
 
       Left at the default, this is decided by the event: on a
       `pull_request` event the action passes `origin/$GITHUB_BASE_REF`, and
@@ -93,6 +97,47 @@ inputs:
       `fetch-depth: 0`, so the base branch is present to read. Without it
       dep-guard exits 2 and the job fails, which is deliberate: a missing
       base is never a reason to fall back to trusting the head.
+
+      Same charset rules as `path`, and additionally may not begin with
+      `-`, so it cannot be read as a git option.
+    required: false
+    default: ''
+  base:
+    description: |
+      What the change is compared against, passed to the scanner as
+      `--base`. Not the same input as `trust-base`, and neither implies
+      the other: `base` decides what changed, `trust-base` decides whose
+      config file is trusted. Both are comparison sides for the lockfile
+      set rule. They usually name the same ref in CI, since
+      the base branch is both the state you diverged from and the state
+      whose rules were approved, but either can be set without the other.
+
+      On a `pull_request` event `base` is ALWAYS `origin/$GITHUB_BASE_REF`,
+      and unlike `trust-base` this one cannot be redirected there: an
+      explicit value on a `pull_request` event is refused with an error
+      rather than honoured, because a pull request could otherwise point
+      the comparison at its own head or its own branch and empty the delta
+      the gate exists to see. On any other event `base` is unset by
+      default and an explicit ref works, so a push, schedule, or
+      workflow_dispatch run can set one.
+
+      Without a base, the scan has no earlier revision to compare
+      dependencies against, so the lockfile-tamper signals that work by
+      comparison (resolved-URL change, integrity change, source-host
+      change) cannot run, and every dependency reads as newly added. See
+      docs/pull-request-mode.md for exactly what still runs in that case.
+
+      There is no value that turns comparison off, and `off` is refused
+      with an error on every event rather than ignored, for the same
+      reason redirecting is refused on a `pull_request` event: an opt-out
+      input would be settable by the very change it is meant to hold at
+      arm's length there, and refusing it everywhere keeps the rule from
+      depending on which event fired.
+
+      A pull_request run using this REQUIRES `actions/checkout` with
+      `fetch-depth: 0`, so the base branch is present to read, exactly as
+      `trust-base` does. A ref that does not resolve exits 2, whatever the
+      event.
 
       Same charset rules as `path`, and additionally may not begin with
       `-`, so it cannot be read as a git option.
@@ -136,7 +181,7 @@ runs:
     # Consumers must run actions/checkout on their repository BEFORE this action.
 
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '22'
 
@@ -157,6 +202,7 @@ runs:
         DG_SARIF_OUTPUT: ${{ inputs.sarif-output }}
         DG_UPLOAD: ${{ inputs.upload-sarif }}
         DG_TRUST_BASE: ${{ inputs.trust-base }}
+        DG_BASE: ${{ inputs.base }}
         # Declared from the event payload so the value can't come from the
         # workflow file even if the platform guarantee failed.
         GITHUB_BASE_REF: ${{ github.base_ref }}
@@ -195,7 +241,8 @@ runs:
         # file from the HEAD, so the `version:` input is written by the pull
         # request being judged. The shape check above proves the input names a
         # version and says nothing about WHICH one: every published version
-        # clears it, and ten are published, 0.1.0 through 0.7.0.
+        # clears it. The scanner this tag ships, which is what an older pin is
+        # compared with below, is DG_TAG_SCANNER, the source of truth.
         #
         # WHAT ALREADY STOPS A BACKWARD PIN TODAY is not the shape check but a
         # FLAG. `--trust-base` arrived in the 0.6.0 scanner, the run step
@@ -208,14 +255,14 @@ runs:
         # a de facto flag-compatibility floor at 0.6.0, and the rule makes it
         # explicit instead of leaving it to be discovered.
         #
-        # The day a 0.8.0 scanner ships with new rules, a pull request pins
-        # 0.7.0, which knows `--trust-base` and runs cleanly, and is judged by
+        # The day a 0.12.0 scanner ships with new rules, a pull request pins
+        # 0.11.1, which knows `--trust-base` and runs cleanly, and is judged by
         # the older rule set it chose for itself.
         #
         # This is the same class of hole as `trust-base: off`, refused by name a
         # few checks below for exactly this reason. The difference is what a
         # reviewer sees: deleting a security step reads as deleting a security
-        # step, while `version: 0.7.0` reads as ordinary version management.
+        # step, while `version: 0.11.1` reads as ordinary version management.
         #
         # FORWARD STAYS ALLOWED, ON AN ASSUMPTION THIS RULE DOES NOT ENFORCE.
         # The rule assumes a newer scanner is at least as strict as the one this
@@ -232,7 +279,7 @@ runs:
         # DG_TAG_SCANNER is THE TESTED SCANNER THIS TAG SHIPS, which moves with
         # the published packages, and it is the `version` input's default. It is
         # compared against as a hardcoded constant because `inputs.version` looks
-        # identical whether the consumer wrote 0.7.0 or the default supplied it,
+        # identical whether the consumer wrote 0.11.1 or the default supplied it,
         # so the step cannot tell a pin from a default and the constant is the
         # only source of truth. It is safe to trust because action.yml comes
         # from the ref the consumer's workflow names, not from the pull
@@ -250,8 +297,8 @@ runs:
         # those in this file to end in a 40-character sha, and it cannot tell
         # prose from a step.)
         DG_TAG_SCANNER_MAJOR=0
-        DG_TAG_SCANNER_MINOR=7
-        DG_TAG_SCANNER_PATCH=0
+        DG_TAG_SCANNER_MINOR=23
+        DG_TAG_SCANNER_PATCH=1
         DG_TAG_SCANNER="${DG_TAG_SCANNER_MAJOR}.${DG_TAG_SCANNER_MINOR}.${DG_TAG_SCANNER_PATCH}"
 
         # GITHUB_BASE_REF being non-empty IS the pull-request test, and it is the
@@ -450,6 +497,46 @@ runs:
         # validate_path, which applies it to every value.
         if [[ -n "${DG_TRUST_BASE}" ]]; then
           validate_path "trust-base" "${DG_TRUST_BASE}"
+        fi
+
+        # `base` is validated the same way as `trust-base`, for the same
+        # reason: it answers a different question (what changed, rather
+        # than whose config is trusted) but it is exactly as much a
+        # control input on a pull_request event, since it decides which
+        # dependencies read as newly added. No opt-out value, `off`
+        # refused by name, same charset, same case-insensitive match.
+        case "${DG_BASE}" in
+          [Oo][Ff][Ff])
+            printf '::error::dep-guard: `base: off` is not supported. There is no value that disables comparison: on a same-repository pull_request event the workflow file runs from the pull request head, so an opt-out input would be settable by the pull request it governs.\n'
+            printf '::error::Leave `base` unset to use the default (origin/$GITHUB_BASE_REF on a pull_request event, nothing on any other event), or set it to a real ref.\n'
+            exit 1
+            ;;
+        esac
+
+        if [[ -n "${DG_BASE}" ]]; then
+          validate_path "base" "${DG_BASE}"
+        fi
+
+        # UNLIKE `trust-base`, an explicit `base` cannot redirect a
+        # pull_request run at all, not even to a ref the caller wrote in the
+        # workflow file. On a same-repository pull_request event the
+        # workflow file runs from the pull request's own head, so the value
+        # of a `base:` input on that event is chosen by the very change
+        # being judged. `trust-base` is safe to redirect there because
+        # whatever ref it names, THAT ref's config and baseline are what
+        # gate the run; `base` has no equivalent backstop, since it only
+        # decides what counts as changed. A pull request could set `base` to
+        # its own head or its own branch and make every one of its
+        # dependency changes read as unchanged, emptying the delta the gate
+        # exists to see. So on a pull_request event `base` is always
+        # `origin/$GITHUB_BASE_REF`, exactly like the default, and an
+        # explicit value is refused rather than honoured. GITHUB_BASE_REF
+        # non-empty is the same pull-request test used above and in the run
+        # step's own default.
+        if [[ -n "${GITHUB_BASE_REF:-}" && -n "${DG_BASE}" ]]; then
+          printf '::error::dep-guard: `base` cannot be set on a pull_request event: %q\n' "${DG_BASE}"
+          printf '::error::On a pull_request event base is always origin/$GITHUB_BASE_REF and cannot be redirected, because a pull request could otherwise point the comparison at its own head or branch and empty the delta. Leave `base` unset on this event; set it on a push, schedule, or workflow_dispatch run instead.\n'
+          exit 1
         fi
 
     # THE SCANNER COMES FROM OUTSIDE THE TREE IT SCANS. Running dep-guard with
@@ -653,6 +740,7 @@ runs:
         DG_FAIL_ON: ${{ inputs.fail-on }}
         DG_SARIF_OUTPUT: ${{ inputs.sarif-output }}
         DG_TRUST_BASE: ${{ inputs.trust-base }}
+        DG_BASE: ${{ inputs.base }}
       run: |
         # NOT "set -uo pipefail". GitHub invokes a composite bash step as
         # `bash --noprofile --norc -eo pipefail {0}`, so errexit is
@@ -754,6 +842,38 @@ runs:
           ARGS+=(--trust-base "origin/${GITHUB_BASE_REF}")
         fi
 
+        # --base, same event-driven default as --trust-base immediately
+        # above, and for the same reason: GITHUB_BASE_REF is set by GitHub
+        # on, and only on, a pull_request event. Unlike --trust-base this
+        # decides what the scan compares dependencies against, not whose
+        # config is trusted, so without it the scan has no earlier
+        # revision and the lockfile-tamper comparison signals cannot run
+        # (see docs/pull-request-mode.md).
+        #
+        # UNLIKE --trust-base, DG_BASE CANNOT BE NON-EMPTY HERE ON A
+        # pull_request EVENT. The validate step above refuses an explicit
+        # `base` input whenever GITHUB_BASE_REF is set, so by the time this
+        # line runs, a non-empty DG_BASE means the event is something
+        # other than pull_request. On a pull_request event this branch is
+        # therefore always skipped and the elif below always supplies the
+        # default. This is a design choice, not a redirect: a pull request
+        # could otherwise point the comparison at its own head or branch
+        # and empty the delta the gate exists to see.
+        #
+        # NEVER PAIRED WITH --staged. dep-guard's own CLI refuses
+        # --staged together with --base (packages/cli/src/cli.ts,
+        # resolveMode), because the two name incompatible comparisons: one
+        # against the git index, one against an arbitrary ref. This
+        # action never has occasion to raise that conflict, because it
+        # never passes --staged at all -- there is no `staged` input and
+        # no code path above that appends the flag -- so the guard here is
+        # simply that ARGS never grows a --staged of its own.
+        if [[ -n "${DG_BASE}" ]]; then
+          ARGS+=(--base "${DG_BASE}")
+        elif [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+          ARGS+=(--base "origin/${GITHUB_BASE_REF}")
+        fi
+
         # SARIF goes to stdout and nothing else does, so this redirects
         # rather than tees: a `tee` of a text banner into a SARIF file is
         # how a sibling action in this family broke its own upload.
@@ -791,7 +911,7 @@ runs:
     # upload rather than about the scan, burying the real cause.
     - name: Upload SARIF
       if: ${{ always() && inputs.upload-sarif == 'true' && steps.run.outputs.results_file != '' }}
-      uses: github/codeql-action/upload-sarif@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: ${{ steps.run.outputs.results_file }}
         category: dep-guard
@@ -835,7 +955,7 @@ runs:
             exit 1
             ;;
           2)
-            printf '::error::dep-guard could not complete its checks (exit 2): an unresolvable trust base, a missing corpus, or a scan path that is not a repository. This is not a clean scan.\n'
+            printf '::error::dep-guard could not complete its checks (exit 2): for example an unresolvable trust base, a missing corpus, a scan path that is not a repository, invalid config, a lockfile or manifest it cannot parse or that is a symlink, a workspace pattern it cannot expand, a lockfile set change it refuses (lockfile-downgrade), or candidate names not checked online (online-names-unchecked: the online budget ran out, a registry did not answer, or online lookups were off while the base config requires them), or names withheld from public registries because only the change says the repository defines them (online-local-name-unconfirmed, which onlineUnchecked note does not cover). The reason is on the log above. This is not a clean scan.\n'
             exit 2
             ;;
           *)

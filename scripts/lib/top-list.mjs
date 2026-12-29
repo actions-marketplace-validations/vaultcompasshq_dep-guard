@@ -43,10 +43,12 @@
 // It is a bar, not a proof. Download counts can be inflated by anyone
 // willing to spend on it, so the floor is one of three things standing
 // between an attacker and an exemption: candidacy comes from an
-// independent popularity ranking rather than self-nomination, the name has
-// to exist in a registry walk this project performed itself, and the alias
-// list is consulted before the top-list exemption, so a curated pair
-// cannot be laundered by getting onto the list at all.
+// independent popularity ranking, a search sweep, an old seed or our own
+// recorded runs (nominations.mjs, which adds an age check) and never from a
+// package's author, the name has to exist in a registry walk this project
+// performed itself, and the alias list is consulted before the top-list
+// exemption, so a curated pair cannot be laundered by getting onto the list
+// at all.
 //
 // Scoped names
 // ------------
